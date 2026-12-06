@@ -21,6 +21,13 @@ int gl_frontend_available;
 static int g_gl_ready;
 #include "glq.h"
 
+/* the program this file last bound: code that borrows the program slot (astc_gl.inc's decoder) puts it back from here.
+   Asking GL instead (GL_CURRENT_PROGRAM) waits for the GL thread to finish everything queued */
+static GLuint g_prog_shadow;
+static void gl_use_program_shadowed(GLuint p){ g_prog_shadow=p; p_glUseProgram(p); }
+#undef glUseProgram
+#define glUseProgram gl_use_program_shadowed
+
 /* GL calls in this file go through glq when it's on */
 #define backend_gl_proc glq_proc
 #define backend_gl_swap glq_swap
@@ -458,6 +465,7 @@ static void gr_rows(void* c, u32 a, u32 b){ GrJob* j=c; u64 o=(u64)a<<20, e=(u64
   while(o<e){ u64 g=j->gva+o, n=0x1000-(g&0xFFF); if(n>e-o) n=e-o; u64 cpu=gmmu_translate(g); if(cpu) memcpy(j->dst+o,GP(cpu),n); else memset(j->dst+o,0,n); o+=n; } }
 static void gmem_read_par(u64 gva, u8* dst, u64 size){ if(g_cs_any) cs_mem_need(gva,size); GrJob j={dst,gva,size}; pf_run(gr_rows,&j,(u32)((size+(1u<<20)-1)>>20),8); }
 static inline void lin_rel(u8* lin, int bps){ if(bps<0) upload_release(&upload_linear,lin); }
+#include "astc_gl.inc"
 static u64 g_upl_t0;
 static u64 st_tchk_ns, st_tupl_ns, st_tb_lookup, st_tb_samp, st_tb_rest, st_tb_bind, st_tb_crop, st_tb_lay, st_tb_vol, st_tb_pre;   /* texture time split: change-check hashing, uploads */
 /* any nonzero byte, 64 at a time. A 3D texture's memory is checked for data before it is uploaded (an empty one isn't
@@ -475,7 +483,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
   t->agen++; aj_forget(t); int a_async=0;
   /* ASTC arrays: the leading levels over 32x32 of every layer decode in the background as well (Prime 4 streams
      256x256x64 and 512x512x16 arrays while you walk: 10-25 ms each on this thread, a hitch per texture) */
-  int a_arr=0; if(t->f.astc && t->target==GL_TEXTURE_2D_ARRAY && t->levels>1 && aj_on()){ while(a_arr+1<(int)t->levels && (u64)(t->w>>a_arr)*(t->h>>a_arr)>32u*32u) a_arr++; }   /* each layer of a level is its own job: down to 64x64, a layer is small enough that only the job count matters */
+  int a_arr=0; { static int gall=-1; if(gall<0) gall=getenv("SWR_ASTC_SPLIT")==NULL; if(t->f.astc && t->target==GL_TEXTURE_2D_ARRAY && t->levels>1 && (!astc_gpu_on() || !gall) && aj_on()){ while(a_arr+1<(int)t->levels && (u64)(t->w>>a_arr)*(t->h>>a_arr)>32u*32u) a_arr++; }   /* each layer of a level is its own job: down to 64x64, a layer is small enough that only the job count matters */ }
   { static int said; t->nup++; if(said<4000 && getenv("SWR_TRACE_UPLOADS") && plat_ns()-g_upl_t0>(u64)atoi(getenv("SWR_TRACE_UPLOADS"))*1000000000ull){ said++; LOG("texture upload %ux%ux%u levels %u fkey %x %llu KB (upload %u)\n",t->w,t->h,t->d,t->levels,t->fkey,(unsigned long long)t->size>>10,t->nup); } }
   { static int e=-1; if(e<0){ e=getenv("SWR_UPLOAD_COPY")!=NULL; if(e) g_upload_direct=0; } }
   const GlFmt* f=&t->f;
@@ -523,6 +531,22 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       else { for(u32 y=0;y<th;y++) memcpy(lin+(u64)y*rowb,src+(u64)y*t->pitch,rowb); }
       upload_unpack_ns+=plat_ns()-upload_stage; upload_stage=plat_ns();
       const u8* up=lin; u8* dec=NULL;
+      /* the large levels of an ASTC texture decode in the background even with the GPU decoder (2026-11-22): an area load
+         brings 117 MB of ASTC at once, 450 MB of pixels, and the GPU decoder took 250-290 ms of GPU time for it in one
+         frame (the swap after it: VRAM +1 GB, the GPU at 98%). The small levels still decode here, so the texture shows at
+         once and its sharp levels follow over the next frames (aj_drain). OFF by default: the sharp levels came 0.5 s late on
+         average and 1.4 s at worst, soft textures (glass) the player saw, and the load still took 124 ms. SWR_ASTC_SPLIT=1: on */
+      static int gpu_all=-1; if(gpu_all<0) gpu_all=getenv("SWR_ASTC_SPLIT")==NULL;
+      int go_async= !gpu_all && ((f->astc && t->target==GL_TEXTURE_2D && layers==1 && l+1<t->levels && a_async==(int)l && (u64)lw*lh>128u*128u && aj_on()) || (int)l<a_arr);
+      if(f->astc && t->target!=GL_TEXTURE_1D && astc_gpu_on() && !go_async){   /* decoded on the GPU into a pixel buffer, filled from it at once (astc_gl.inc) */
+        astc_gpu_decode(lin,lw,lh,t->target==GL_TEXTURE_3D? ld : 1,f->bw,f->bh);
+        upload_decode_ns+=plat_ns()-upload_stage; upload_stage=plat_ns();
+        if(t->target==GL_TEXTURE_2D) glTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,lh,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        else if(t->target==GL_TEXTURE_2D_ARRAY || t->target==GL_TEXTURE_CUBE_MAP_ARRAY) glTexSubImage3D(t->target,l,0,0,layer,lw,lh,1,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        else if(t->target==GL_TEXTURE_CUBE_MAP) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X+layer,l,0,0,lw,lh,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        else if(t->target==GL_TEXTURE_3D) glTexSubImage3D(GL_TEXTURE_3D,l,0,0,0,lw,lh,ld,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0); upload_driver_ns+=plat_ns()-upload_stage;
+        lin_rel(lin,bps); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       /* ld is 1 unless this is a 3D texture: every slice is decoded and uploaded, not only the first (the rest used to come from past the end of the buffer, so the fog noise of the Ice Belt lake was garbage) */
       if((f->astc||f->dec) && !(dec=upload_buffer(&upload_decoded,(u64)lw*lh*ld*4+64))){ upload_release(&upload_linear,lin); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       if((f->astc && t->target==GL_TEXTURE_2D && layers==1 && l+1<t->levels && a_async==(int)l && (u64)lw*lh>128u*128u && aj_on()) || (int)l<a_arr){
