@@ -1013,9 +1013,24 @@ int audren_update(SvcObj* o, IpcCtx* c){
      second for half a second during a transition, and one block per call made 50 s of sound for a 160 ms queue (11735
      blocks dropped, the sound out of step afterwards). Audio advances with real time only, as on the console */
   { u64 now=plat_ns(); u32 blocks=1; double owed=0;
-    if(o->u[6]){ memcpy(&owed,&o->u[7],8); owed+=(double)(now-o->u[6])/5000000.0; if(owed>8) owed=8; blocks=(u32)owed; owed-=blocks; memcpy(&o->u[7],&owed,8); }
+    if(o->u[6]){ memcpy(&owed,&o->u[7],8); owed+=(double)(now-o->u[6])/5000000.0;
+      /* Late by more than 40 ms: the rest used to be thrown away (owed>8 -> 8), so sound lost that time for good: 4.2 s
+         in an 18 minute session, voices behind the animation after every hitch. On the console the audio keeps running
+         through a stall, so it is all caught up now; what doesn't fit the output queue is dropped from the output, not
+         from the clock. Past 30 s (the game paused, not a hitch) the rest is let go. SWR_AUDIO_OWED=N sets the cap in
+         5 ms blocks, 8 being what was thrown away before */
+      { static int cap=-1; if(cap<0){ const char*e=getenv("SWR_AUDIO_OWED"); cap=e&&e[0]?atoi(e):6000; if(cap<1)cap=6000; }
+        if(owed>cap){ static int said; if(said<8){ said++; LOG("audio: the game was %.1f s late to update the sound: the rest of that time is lost\n",owed*0.005); } owed=cap; } }
+      blocks=(u32)owed; owed-=blocks; memcpy(&o->u[7],&owed,8); }
     o->u[6]=now;
     { extern int g_audio_status_only; g_audio_status_only= blocks==0; audio_render(o,ih,in,is,voices_in,nvoices,q); g_audio_status_only=0; }
+    /* Catching up after a late update (several blocks at once): no further than every playing voice has sound queued.
+       A voice that ran dry mid-block was cut off, an audible click, while the game would have queued more on its next
+       update. The blocks not mixed carry over; past 6 owed they are mixed anyway, so a sound that simply ends cannot
+       hold the rest back. SWR_AUDIO_HEADROOM=0: mix every owed block, as before */
+    if(blocks>1){ static int hron=-1; if(hron<0){ const char*e=getenv("SWR_AUDIO_HEADROOM"); hron=e&&e[0]?(atoi(e)!=0):1; }
+      if(hron){ extern u32 audio_headroom(SvcObj*); u32 hr=audio_headroom(o); u32 extra=blocks-1;
+        if(extra>hr){ double owed2=0; memcpy(&owed2,&o->u[7],8); double keep=(double)(extra-hr); if(owed2+keep<=6.0){ owed2+=keep; memcpy(&o->u[7],&owed2,8); blocks=hr+1; } } } }
     if(blocks>1){ static u8* again; static u32 again_cap; u32 vbytes=nvoices*0x170;
       if(vbytes>again_cap){ free(again); again=malloc(vbytes); again_cap=vbytes; }
       memcpy(again,voices_in,vbytes); for(u32 i=0;i<nvoices;i++){ again[i*0x170+8]=0; again[i*0x170+0x159]=0; }

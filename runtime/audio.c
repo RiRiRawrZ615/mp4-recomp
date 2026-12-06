@@ -31,6 +31,7 @@ typedef struct {
   ABuffer q[8];int nq;double position,played_fraction;u64 played;u32 consumed;
   u8 submitted[4],was_playing,format_warned; i16 h1[AC],h2[AC];
   float filter[AC][2][4];
+  u8 playing, starved; double step;   /* audio_headroom: playing this update, ran dry mid-block, its resampling step */
 } AVoice;
 typedef struct {u8 valid,used;u32 count,dest;float volume,matrix[24][24];} AMix;
 /* I3DL2 reverb (effect type 5). A game can run one in place on buffers of its submix with a low dry gain: without it that
@@ -180,6 +181,46 @@ static void aoutput(const i16*pcm){
 #else
 static void aoutput(const i16*pcm);
 #endif
+static float g_audio_side[2];   /* loudest left and right sample since the last audio log line */
+static u64 g_audio_starved, g_audio_clipped, g_audio_gaps;   /* reported with the "active voices" line */
+/* How many more 5 ms blocks every playing voice can still mix from what it has queued (looping sounds don't count).
+   main.c mixes no more than this when catching up after a late update: a voice that ran dry mid-block was cut off
+   (an audible click), and the game would have queued more on its next update. SWR_AUDIO_HEADROOM=0: mix them all */
+u32 audio_headroom(SvcObj* o){
+  ARenderer* r=(ARenderer*)(size_t)o->u[4]; if(!r) return 1000;
+  double best=1e9;
+  for(u32 id=0;id<AV;id++){ AVoice* v=&r->voices[id]; if(!v->playing || !v->nq || v->q[v->nq-1].loop) continue;
+    double rem=-v->position; for(int k=0;k<v->nq;k++) rem+=v->q[k].frames;
+    double st= v->step>0? v->step : 1.0; double blocks=rem/st/AF; if(blocks<best) best=blocks; }
+  return best>=1000? 1000 : best<0? 0 : (u32)best; }
+/* Metroid Prime 4 parks voices at state 2 while it handles input: still in use, still playing, buffers queued, and
+   the same voices resume with the same rate and no resubmission one update later. The gate below took only play 0
+   and the stop rule cleared only play 1, so a parked voice matched neither: not mixed, not stopped, silent with its
+   queue intact, and the mix fell to its reverb tail for the length of the park, 5 to 65 ms per press. Keep a state-2
+   voice feeding its queue; a real stop (play 1) still clears. SWR_AUDIO_PLAY2=0: the old gate */
+static int g_play2_hold(void){ static int c=-1; if(c<0){ const char*e=getenv("SWR_AUDIO_PLAY2"); c=e&&e[0]?(atoi(e)!=0):1; } return c; }
+/* On the same input the game re-bases every voice's volume to about a sixth of the level it was already at, for one
+   5 ms chunk, then climbs back in sixths. That first step is five sixths of the amplitude in a single sample: a pop,
+   and the climb is the quiet moment that follows it. Two 10-minute console captures carry 1 to 3 of these ladders in
+   20 minutes of gameplay against one per press here, so the console does not render them. Hold the established level
+   across a detected re-base: an ask below 55% of the level this voice was at holds it until the ask returns or 120 ms
+   pass, whichever comes first. A voice still climbing into a sound never holds, and a collapse to silence is left
+   alone. SWR_AUDIO_RAMP_HOLD=0: the game's own volume, unheld */
+static int g_ramp_hold_on(void){ static int c=-1; if(c<0){ const char*e=getenv("SWR_AUDIO_RAMP_HOLD"); c=e&&e[0]?(atoi(e)!=0):1; } return c; }
+static float ramp_est_[AV], ramp_hold_[AV]; static int ramp_n_[AV];
+static float vol_ramp_hold(u32 id,float ask){
+  if(!g_ramp_hold_on()) return ask;
+  float est=ramp_est_[id];
+  if(ramp_n_[id]){
+    if(ask>=est*0.98f||ramp_n_[id]>24){ ramp_n_[id]=0; if(ask>est*0.6f) est=ask; }
+    else return ramp_hold_[id];
+  } else if(ask<est*0.55f&&ask>est*0.05f&&est>1e-4f){
+    ramp_hold_[id]=est; ramp_n_[id]=1; return est;
+  }
+  if(ask>=est*0.6f) est=ask;   /* no absolute floor: track whatever level this voice sits at */
+  ramp_est_[id]=est;
+  return ask;
+}
 static void acapture(const i16*pcm){
   static int checked;static FILE*f;static u32 bytes;static u32 limit=48000*4*12;
   if(!checked){checked=1;const char*seconds=getenv("SWR_DUMP_AUDIO_SECONDS");if(seconds){int n=atoi(seconds);if(n>0&&n<=900)limit=48000*4*(u32)n;}const char*path=getenv("SWR_DUMP_AUDIO");if(path&&*path){f=fopen(path,"wb+");if(f){u8 header[44]={0};fwrite(header,1,44,f);}}}
@@ -326,16 +367,17 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
       for(u32 x=0;x<4;x++){int slot=(head+x)&3;const u8*wb=vi+0x60+slot*0x38;
         if(wb[0x1A])v->submitted[slot]=0;
         else if(au64(wb)&&au64(wb+8)&&!v->submitted[slot]){v->submitted[slot]=1;atrace_voice("submit",id,v,vi,wb);ABuffer b=adecode(v,vi,wb,slot);
+          if(b.pcm&&v->starved){g_audio_gaps++;v->starved=0;}   /* it had run dry and the game kept going: a real gap */
           if(b.pcm&&v->nq<8)v->q[v->nq++]=b;else{free(b.pcm);v->consumed++;if(!v->format_warned){v->format_warned=1;WARN("audio: voice %u buffer rejected, format=%u channels=%u start=%d end=%d bytes=%llu\n",id,vi[0xB],au32(vi+0x18),ai32(wb+0x10),ai32(wb+0x14),(unsigned long long)au64(wb+8));}}}}
       for(u8 n=vi[0x159];n&&v->nq;n--){apop(v);v->position=0;}
       if(play==1&&v->was_playing){atrace_voice("stop",id,v,vi,NULL);aclear(v,1);memset(v->filter,0,sizeof v->filter);}
-      v->was_playing=play!=1;
-      if(play==0&&v->nq&&o->u[3]==0&&!g_audio_status_only){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
-        double step=(double)rate*pitch/48000.0;u32 mix=au32(vi+0x58),spl=au32(vi+0x5C);
+      v->was_playing=play!=1; v->playing= play==0||(play==2&&g_play2_hold());
+      if((play==0||(play==2&&g_play2_hold()))&&v->nq&&o->u[3]==0&&!g_audio_status_only){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20);volume=vol_ramp_hold(id,volume);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
+        double step=(double)rate*pitch/48000.0;v->step=step;u32 mix=au32(vi+0x58),spl=au32(vi+0x5C);
         const ASplit*st= mix>=AM&&spl<ASI&&r->split[spl].count? &r->split[spl] : NULL;   /* routed through a splitter */
         if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
         if(!r->logged_voice){r->logged_voice=1;LOG("audio: first voice %u, format %u, %u channels, %u Hz, volume %.3f, mix %u, %u buffers\n",id,vi[0xB],au32(vi+0x18),rate,volume,mix,v->nq);}
-        for(int n=0;n<AF&&v->nq;n++){ABuffer*b=&v->q[0];u32 at=(u32)v->position;if(at>=b->frames)at=b->frames-1;u32 next=at+1;if(next>=b->frames)next=b->loop?0:at;float fraction=(float)(v->position-at);
+        int n=0;for(;n<AF&&v->nq;n++){ABuffer*b=&v->q[0];u32 at=(u32)v->position;if(at>=b->frames)at=b->frames-1;u32 next=at+1;if(next>=b->frames)next=b->loop?0:at;float fraction=(float)(v->position-at);
           for(u32 ch=0;ch<b->channels;ch++){float value=b->pcm[at*b->channels+ch]+(b->pcm[next*b->channels+ch]-b->pcm[at*b->channels+ch])*fraction;value=abiquad(v,vi,ch,value)*volume;
             if(st){for(u32 k=ch;k<st->count;k+=b->channels){if(st->ids[k]>=ASD)continue;const ADest*d=&r->dest[st->ids[k]];if(!d->used||d->mix>=AM||!r->mix[d->mix].valid)continue;
                 u32 dc=r->mix[d->mix].count>24?24:r->mix[d->mix].count;for(u32 dst=0;dst<dc;dst++){float gain=d->volume[dst];if(gain)r->samples[((size_t)d->mix*24+dst)*AF+n]+=value*gain;}}
@@ -349,6 +391,7 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
             if(g_opt_audio_eos_sample_count&&v->q[0].eos){v->played=(u64)v->position;v->played_fraction=v->position-v->played;}
             apop(v);}
         }
+        if(n<AF){ g_audio_starved++; v->starved=1; }   /* the voice ran out of queued sound partway through this 5 ms block */
       }
     }
     memcpy(status+i*16,&v->played,8);memcpy(status+i*16+8,&v->consumed,4);
@@ -364,7 +407,7 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
   if(o->u[3]==0){i16 pcm[AF*2];extern int g_opt_volume;float final_volume=(r->mix[0].valid?r->mix[0].volume:1)*(float)g_opt_volume*0.01f;   /* [Audio] volume, live */float peak=0;
     {static int checked;static FILE*csv;if(!checked){checked=1;const char*e=getenv("SWR_AUDIO_MIX_CSV");if(e&&*e){csv=fopen(e,"w");if(csv)fprintf(csv,"ns,tick,active,sink_count,input,source,rms,peak\n");}}
       if(csv&&r->ticks%40==0){for(u32 ch=0;ch<r->sink_count;ch++){u32 source=r->sink_inputs[ch];if(source>=24)continue;double sum=0;float peak=0;for(int n=0;n<AF;n++){float value=r->samples[(size_t)source*AF+n]*final_volume;sum+=(double)value*value;if(fabsf(value)>peak)peak=fabsf(value);}fprintf(csv,"%llu,%llu,%u,%u,%u,%u,%.8f,%.8f\n",(unsigned long long)plat_ns(),(unsigned long long)r->ticks,active,r->sink_count,ch,source,sqrt(sum/AF),peak);}fflush(csv);}}
-    for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(sample>0.9999695f)sample=0.9999695f;if(sample< -1)sample= -1;pcm[n*2+ch]=(i16)lrintf(sample*32768);}
-    aoutput(pcm);acapture(pcm);if(r->ticks%1000==0)LOG("audio: %u active voices, final mix volume %.3f, peak %.4f, sink channels %u\n",active,final_volume,peak,r->sink_count);
+    for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(absolute>g_audio_side[ch])g_audio_side[ch]=absolute;if(sample>0.9999695f){sample=0.9999695f;g_audio_clipped++;}if(sample< -1){sample= -1;g_audio_clipped++;}pcm[n*2+ch]=(i16)lrintf(sample*32768);}
+    aoutput(pcm);acapture(pcm);if(r->ticks%1000==0){LOG("audio: %u active voices, final mix volume %.3f, peak %.4f, left %.4f right %.4f, sink channels %u; since the last line %llu voice blocks ran out of sound early, %llu real gaps (a voice ran dry, then got more sound), %llu samples clipped\n",active,final_volume,peak,g_audio_side[0],g_audio_side[1],r->sink_count,(unsigned long long)g_audio_starved,(unsigned long long)g_audio_gaps,(unsigned long long)g_audio_clipped);g_audio_starved=0;g_audio_clipped=0;g_audio_gaps=0;g_audio_side[0]=g_audio_side[1]=0;}
   }r->ticks++;
 }
