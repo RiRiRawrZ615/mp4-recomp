@@ -436,6 +436,17 @@ static u32 ur2_alloc(u32 n){
 #define BP_MIN (16ull<<20)
 static struct { GLuint b; u8* p; u64 cap, last; GLsync f; } g_bp[2]; static int g_bp_on, g_bp_next;
 static void bp_free(int k){ if(g_bp[k].f){ p_u2ds(g_bp[k].f); g_bp[k].f=0; } if(g_bp[k].b) glDeleteBuffers(1,&g_bp[k].b); g_bp[k].b=0; g_bp[k].p=NULL; g_bp[k].cap=0; }
+/* GL_NV_texture_compression_vtc (NVIDIA): an S3TC texture with depth is stored as 4x4x4 blocks, each the four slices'
+   4x4 blocks one after another (x, then y, then groups of four slices), not slice after slice as the Switch and Mesa
+   have it. Uploaded as they are, Prime 4's lighting volumes (1408x256x1008 BC1) were scrambled across every four
+   slices: the arm cannon and whatever the volumes light black, rainbow noise where the scene read them. So on such a
+   driver the blocks are put in that order first. SWR_NO_VTC=1: off */
+static int g_vtc;
+static int vtc_fmt(GLenum f){ return (f>=0x83F0 && f<=0x83F3) || (f>=0x8C4C && f<=0x8C4F); }   /* S3TC DXT1-5, sRGB too */
+static void vtc_order(const u8* in, u8* out, u32 tw, u32 th, u32 d, u32 bpb){   /* tw x th blocks a slice, bpb bytes a block */
+  size_t slice=(size_t)tw*th*bpb, o=0;
+  for(u32 z0=0;z0<d;z0+=4){ u32 nz= d-z0<4? d-z0 : 4;
+    for(u32 y=0;y<th;y++) for(u32 x=0;x<tw;x++) for(u32 k=0;k<nz;k++){ memcpy(out+o,in+(size_t)(z0+k)*slice+((size_t)y*tw+x)*bpb,bpb); o+=bpb; } } }
 static u8* bp_get(u64 n, int* slot){
   if(!g_bp_on){ g_bp_on=-1; if(g_gles || getenv("SWR_NO_BIG_PBO")) return NULL;
     if(!u2_procs()) return NULL;
@@ -553,7 +564,9 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
         else if(t->target==GL_TEXTURE_2D) glCompressedTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,lh,f->ifmt,isz,up);
         else if(t->target==GL_TEXTURE_2D_ARRAY || t->target==GL_TEXTURE_CUBE_MAP_ARRAY) glCompressedTexSubImage3D(t->target,l,0,0,layer,lw,lh,1,f->ifmt,isz,up);
         else if(t->target==GL_TEXTURE_CUBE_MAP) glCompressedTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X+layer,l,0,0,lw,lh,f->ifmt,isz,up);
-        else if(t->target==GL_TEXTURE_3D) glCompressedTexSubImage3D(GL_TEXTURE_3D,l,0,0,0,lw,lh,ld,f->ifmt,isz*ld,up);
+        else if(t->target==GL_TEXTURE_3D){ u8* v= g_vtc && up && ld>1 && vtc_fmt(f->ifmt)? malloc((size_t)isz*ld) : NULL;   /* NVIDIA's 4x4x4 order (g_vtc) */
+          if(v) vtc_order(up,v,tw,th,ld,f->bpp);
+          glCompressedTexSubImage3D(GL_TEXTURE_3D,l,0,0,0,lw,lh,ld,f->ifmt,isz*ld,v? v : up); free(v); }
       } else {
         GLenum fm= (f->astc||f->dec)? GL_RGBA : f->fmt, ty= (f->astc||f->dec)? GL_UNSIGNED_BYTE : f->type;
         if(t->target==GL_TEXTURE_2D) glTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,lh,fm,ty,up);
@@ -954,6 +967,8 @@ static void slab_upload(Tex* t, u32 i){
   size_t n=(size_t)t->sl_rowb*t->sl_th*nz; u8* lin=malloc(n); if(!lin){ free(own); return; }
   DsJob dj={lin,src,t->slb,t->sl_rowb,t->sl_th,t->sl_lbh,t->sl_lbd}; pf_run(ds_rows,&dj,nz*t->sl_th,(u32)((256u<<10)/(t->sl_rowb? t->sl_rowb : 1)));
   glBindTexture(GL_TEXTURE_3D,t->id); glPixelStorei(GL_UNPACK_ALIGNMENT,1); glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+  if(t->f.compressed && g_vtc && nz>1 && vtc_fmt(t->f.ifmt) && t->f.bpp){   /* NVIDIA's 4x4x4 order (g_vtc); slabs start at multiples of 16 slices */
+    u8* v=malloc(n); if(v){ vtc_order(lin,v,t->sl_rowb/t->f.bpp,t->sl_th,nz,t->f.bpp); free(lin); lin=v; } }
   if(t->f.compressed) glCompressedTexSubImage3D(GL_TEXTURE_3D,0,0,0,(GLint)z0,t->w,t->h,nz,t->f.ifmt,(GLsizei)n,lin);
   else glTexSubImage3D(GL_TEXTURE_3D,0,0,0,(GLint)z0,t->w,t->h,nz,t->f.fmt,t->f.type,lin);
   free(lin); free(own); mb_reset(); st_slab_up++; }
@@ -4237,11 +4252,13 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     g_par=0; int vl=0; GLint n=0; glGetIntegerv(GL_NUM_EXTENSIONS,&n); typedef const GLubyte* (APIENTRY*GSI2)(GLenum,GLuint); GSI2 gsi=(GSI2)backend_gl_proc("glGetStringi");
     for(GLint k=0;k<n && gsi;k++){ const char* e=(const char*)gsi(GL_EXTENSIONS,(GLuint)k); if(!e) continue;
       if(!strcmp(e,"GL_KHR_parallel_shader_compile")||!strcmp(e,"GL_ARB_parallel_shader_compile")) g_par=1;
+      if(!strcmp(e,"GL_NV_texture_compression_vtc") && !getenv("SWR_NO_VTC")) g_vtc=1;
       if(!g_gles && !strcmp(e,"GL_KHR_texture_compression_astc_ldr") && getenv("SWR_ASTC_DRIVER")) g_has_astc=1;   /* desktop drivers emulate it on the GL thread */
       if(!strcmp(e,"GL_ARB_shader_viewport_layer_array")) vl|=1; if(!strcmp(e,"GL_AMD_vertex_shader_layer")) vl|=2; if(!strcmp(e,"GL_NV_viewport_array2")) vl|=4;
       if(!strcmp(e,"GL_ARB_shader_draw_parameters")) g_has_dp=1; }
     { extern int g_vs_layer_ext; g_vs_layer_ext= g_gles? 0 : (vl&1)? 1 : (vl&2)? 2 : (vl&4)? 3 : 0;
       LOG("gpu: render target layer from the vertex shader: %s\n",g_vs_layer_ext==1? "ARB_shader_viewport_layer_array" : g_vs_layer_ext==2? "AMD_vertex_shader_layer" : g_vs_layer_ext==3? "NV_viewport_array2" : "not available (drawn to layer 0)"); }
+    if(g_vtc) LOG("gpu: GL_NV_texture_compression_vtc: S3TC 3D textures are reordered into its 4x4x4 blocks\n");
     if(!g_gles) LOG("ASTC textures: %s\n",g_has_astc && !getenv("SWR_ASTC_CPU")? "decoded by the GPU (fast, with mipmaps)" : "decoded on the CPU");
     if(getenv("SWR_SYNC_SHADERS")) g_par=0;
     if(g_par){ typedef void (APIENTRY*MSCT)(GLuint); MSCT f=(MSCT)backend_gl_proc("glMaxShaderCompilerThreadsKHR"); if(!f) f=(MSCT)backend_gl_proc("glMaxShaderCompilerThreadsARB"); if(f) f(0xFFFFFFFFu); }
