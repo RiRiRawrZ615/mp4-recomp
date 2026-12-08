@@ -70,6 +70,11 @@ int g_diag_draws; static u64 g_gpu_busy; static u64 st_tex_ok, st_tex_null, st_t
 
 u64 gpu_busy_ns(void){ return __atomic_load_n(&g_gpu_busy,__ATOMIC_RELAXED); }
 extern u32 g_submit_epoch;
+/* swr-probe: one log line per texture per event class, hunting what fills the bloom/exposure source */
+static u64 g_pv[64]; static int g_pn; static u32 g_ptot;
+static int probe_once(int cls, u64 gva){ u64 key=gva|((u64)cls<<56);
+  for(int i=0;i<g_pn;i++) if(g_pv[i]==key) return 0;
+  if(g_pn<64) g_pv[g_pn++]=key; if(g_ptot++>400) return 0; return 1; }
 static u64 st_compiling, st_cb_skip, st_cb_bytes, st_vb_hashed, st_vb_up, st_tex_up; static u64 st_noshader, st_shfail, st_noprog, st_nort, st_drawn, st_clears, st_pres_rt, st_pres_cpu, st_shaders;
 extern int g_opt_res;
 static float g_scale=1.0f;       /* internal res scale, 0.25..4 */
@@ -400,6 +405,7 @@ static void aj_drain(void){
       if(t->target==GL_TEXTURE_2D) glTexSubImage2D(GL_TEXTURE_2D,(GLint)j->level,0,0,(GLsizei)j->w,(GLsizei)j->h,GL_RGBA,GL_UNSIGNED_BYTE,px);
       else glTexSubImage3D(t->target,(GLint)j->level,0,0,(GLint)j->layer,(GLsizei)j->w,(GLsizei)j->h,1,GL_RGBA,GL_UNSIGNED_BYTE,px);
       if(t->apend) t->apend--;
+      if(probe_once(6,t->gva)) LOG("swr-probe: async fill level %u for %ux%u gva=%llx (apend %u abase %d)\n",j->level,t->w,t->h,(unsigned long long)t->gva,t->apend,t->abase);
       /* show the finest level that is in now (levels arrive in any order: base = the largest contiguous run from the bottom;
          arrays switch to the full chain once every layer is in) */
       if(!t->apend) glTexParameteri(t->target,GL_TEXTURE_BASE_LEVEL,0);
@@ -488,7 +494,7 @@ static int mem_nonzero(const u8* p, u64 n){ u64 i=0;
   return 0; }
 static u64 st_zero3d_skip, st_zero3d_bytes;
 static void tex_upload_(Tex* t);
-static void tex_upload(Tex* t){ u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
+static void tex_upload(Tex* t){ if(t->levels>1 && probe_once(2,t->gva)) LOG("swr-probe: upload %ux%u levels=%u fkey=%x\n",t->w,t->h,t->levels,t->fkey); u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
 static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t->size; u64 upload_start=plat_ns(), upload_read_ns=0, upload_unpack_ns=0, upload_decode_ns=0, upload_driver_ns=0, upload_stage;
   if(tex_zero_height_fix(t)) return;
   t->agen++; aj_forget(t); int a_async=0;
@@ -1061,6 +1067,7 @@ static Tex* tex_from_tic_(u32* tic){
   if(type==0 || type==4) h=1;
   if(type==3){ d=6; } else if(type==8){ d=d*6; }
   GlFmt f=tic_format(tic[0],srgb);
+  if(levels>1 && probe_once(1,gva)) LOG("swr-probe: TIC %ux%u levels=%u type=%u fmt0=%x astc=%d\n",w,h,levels,type,tic[0]&0x7FFFF,f.astc);
   /* garbage TIC (bad format, null address, silly size): return null instead of trying to upload
      hundreds of MB of junk */
   if(!f.bpp || !gva || w>16384 || h>16384 || d>2048 || levels>15){ return NULL; }
@@ -2798,7 +2805,7 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
     u32 handle=sh_tex_handle(stage,tcb,st);
     u32 tic_id=handle&0xFFFFF, tsc_id=(handle>>20)&0xFFF;
     u32 tic[8], tsc[8]; gmem_read(tic_base+tic_id*32ull,tic,32); gmem_read(tsc_base+tsc_id*32ull,tsc,32);
-    u64 q0=plat_ns(); Tex* t=tex_from_tic(tic); u64 q1=plat_ns(); st_tb_lookup+=q1-q0;
+    u64 q0=plat_ns(); Tex* t=tex_from_tic(tic); if(!t && probe_once(3,((u64)(tic[2]&0xFFFF)<<32)|tic[1])) LOG("swr-probe: draw samples a missing texture gva=%llx tic0=%x\n",(unsigned long long)((u64)(tic[2]&0xFFFF)<<32)|tic[1],tic[0]&0x7FFFF); u64 q1=plat_ns(); st_tb_lookup+=q1-q0;
     int unit=(stage==0? 0 : stage==4? 1 : 2)*(g_gles? 16 : 32)+i; if(!mb) glActiveTexture(GL_TEXTURE0+unit);
     /* the shader's sampler type wins */
     GLenum want= st->type==2? GL_TEXTURE_3D : st->type==3? (st->array? GL_TEXTURE_CUBE_MAP_ARRAY : GL_TEXTURE_CUBE_MAP) : st->array? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
@@ -4761,8 +4768,9 @@ void gpu_gl_dispatch(GpuChannel* ch, const u32* q, u64 code){
       u32 tic[8]; gmem_read(tic_base+(h&0xFFFFF)*32ull,tic,32); Tex* t=tex_from_tic(tic); GLenum f= t? img_fmt(t->f.ifmt) : 0;
       icls[i]= t? fmt_cls(t->f.ifmt) : 0; ibpp[i]= t && t->f.bpp? (int)t->f.bpp : 4;
       if(t && f){ int ty=p->si.img[i].type; glBindImageTexture(i,t->id,0,(ty==2||ty==4||ty==5)? GL_TRUE : GL_FALSE,0,GL_WRITE_ONLY,f); t->gpu_written=1; t->wgen++; nimg_ok++;
+        if(probe_once(5,t->gva)) LOG("swr-probe: compute writes image %ux%u at %llx fmt=%x (level 0 bound)\n",t->w,t->h,(unsigned long long)t->gva,f);
         static int said; if(said<8){ said++; LOG("compute: writes image %ux%ux%u at %llx (format %x)\n",t->w,t->h,t->d,(unsigned long long)t->gva,f); } }
-      else { glBindImageTexture(i,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_R32F); static int said; if(said<4){ said++; LOG("compute: image %d without a usable texture (tic %x)\n",i,h); } } }
+      else { glBindImageTexture(i,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_R32F); { u64 gv=((u64)(tic[2]&0xFFFF)<<32)|tic[1]; if(probe_once(4,gv)) LOG("swr-probe: compute image with no usable texture gva=%llx tic0=%x\n",(unsigned long long)gv,tic[0]&0x7FFFF); } static int said; if(said<4){ said++; LOG("compute: image %d without a usable texture (tic %x)\n",i,h); } } }
     { /* cache uniform locations per program; a glGet per dispatch stalls mesa_glthread */
       if(!p->loc_ok){ p->loc[0]=glGetUniformLocation(p->prog,"swr_ic"); p->loc[1]=glGetUniformLocation(p->prog,"swr_ib"); p->loc[2]=glGetUniformLocation(p->prog,"swr_tc"); p->loc[3]=glGetUniformLocation(p->prog,"swr_tb"); p->loc_ok=1; }
       if(p->loc[0]>=0) glUniform1iv(p->loc[0],8,icls); if(p->loc[1]>=0) glUniform1iv(p->loc[1],8,ibpp);
