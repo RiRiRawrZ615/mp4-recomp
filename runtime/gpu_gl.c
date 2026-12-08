@@ -71,10 +71,11 @@ int g_diag_draws; static u64 g_gpu_busy; static u64 st_tex_ok, st_tex_null, st_t
 u64 gpu_busy_ns(void){ return __atomic_load_n(&g_gpu_busy,__ATOMIC_RELAXED); }
 extern u32 g_submit_epoch;
 /* swr-probe: one log line per texture per event class, hunting what fills the bloom/exposure source */
-static u64 g_pv[64]; static int g_pn; static u32 g_ptot;
+static u64 g_pv[2048]; static int g_pn; static u32 g_ptot;
 static int probe_once(int cls, u64 gva){ u64 key=gva|((u64)cls<<56);
   for(int i=0;i<g_pn;i++) if(g_pv[i]==key) return 0;
-  if(g_pn<64) g_pv[g_pn++]=key; if(g_ptot++>400) return 0; return 1; }
+  if(g_pn<2048) g_pv[g_pn++]=key; if(g_ptot++>4000) return 0; return 1; }
+static int g_tr_arm, g_tr_on, g_tr_n, g_tr_img; static FILE* g_tr; static u64 g_tr_until;   /* F5/persistent frame trace (used below and from tex_upload) */
 static u64 st_compiling, st_cb_skip, st_cb_bytes, st_vb_hashed, st_vb_up, st_tex_up; static u64 st_noshader, st_shfail, st_noprog, st_nort, st_drawn, st_clears, st_pres_rt, st_pres_cpu, st_shaders;
 extern int g_opt_res;
 static float g_scale=1.0f;       /* internal res scale, 0.25..4 */
@@ -494,7 +495,10 @@ static int mem_nonzero(const u8* p, u64 n){ u64 i=0;
   return 0; }
 static u64 st_zero3d_skip, st_zero3d_bytes;
 static void tex_upload_(Tex* t);
-static void tex_upload(Tex* t){ if(t->levels>1 && probe_once(2,t->gva)) LOG("swr-probe: upload %ux%u levels=%u fkey=%x\n",t->w,t->h,t->levels,t->fkey); u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
+static void tex_upload(Tex* t){ if(t->levels>1 && probe_once(2,t->gva)) LOG("swr-probe: upload %ux%u levels=%u fkey=%x\n",t->w,t->h,t->levels,t->fkey);
+  /* the bloom/exposure source's upload starts a persistent trace: whatever fills it happens after this */
+  if(t->levels>1 && !t->f.astc && t->w==1024 && t->h==576 && !g_tr_on){ g_tr_arm=1; g_tr_until=(u64)g_frame+1000000; }
+  u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
 static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t->size; u64 upload_start=plat_ns(), upload_read_ns=0, upload_unpack_ns=0, upload_decode_ns=0, upload_driver_ns=0, upload_stage;
   if(tex_zero_height_fix(t)) return;
   t->agen++; aj_forget(t); int a_async=0;
@@ -2023,6 +2027,7 @@ static void state_dirty(void);
 
 int r3d_blit_gl(Surf2Dg* s, Surf2Dg* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx, double sdy){ state_dirty();
   Tex* st=tex_find_rt(s->addr);
+  if(probe_once(8,d->addr)) LOG("swr-probe: blit into %ux%u fmt=%x gva=%llx (src %ux%u)\n",d->width,d->height,d->format,(unsigned long long)d->addr,s->width,s->height);
   trace_note("BLIT2D %llx(%ux%u f%x%s) -> %llx(%ux%u f%x) dst(%d,%d %dx%d) src(%.1f,%.1f step %.3f,%.3f)\n",(unsigned long long)s->addr,s->width,s->height,s->format,st?" RT":"",
     (unsigned long long)d->addr,d->width,d->height,d->format,dx,dy,dw,dh,sx,sy,sdx,sdy);
   if(st && !st->f.depth){ for(Tex* q=texh[hkey(s->addr)];q;q=q->next) if(q->gva==s->addr && q->is_rt && q->f.depth && q!=st){ static int said; if(said<4){ said++; LOG("gpu: 2D copy source %llx: colour RT %ux%u (fmt %x) picked, a depth RT %ux%u is there too\n",(unsigned long long)s->addr,st->w,st->h,st->f.ifmt,q->w,q->h); } } }
@@ -2805,7 +2810,9 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
     u32 handle=sh_tex_handle(stage,tcb,st);
     u32 tic_id=handle&0xFFFFF, tsc_id=(handle>>20)&0xFFF;
     u32 tic[8], tsc[8]; gmem_read(tic_base+tic_id*32ull,tic,32); gmem_read(tsc_base+tsc_id*32ull,tsc,32);
-    u64 q0=plat_ns(); Tex* t=tex_from_tic(tic); if(!t && probe_once(3,((u64)(tic[2]&0xFFFF)<<32)|tic[1])) LOG("swr-probe: draw samples a missing texture gva=%llx tic0=%x\n",(unsigned long long)((u64)(tic[2]&0xFFFF)<<32)|tic[1],tic[0]&0x7FFFF); u64 q1=plat_ns(); st_tb_lookup+=q1-q0;
+    u64 q0=plat_ns(); Tex* t=tex_from_tic(tic); if(!t && probe_once(3,((u64)(tic[2]&0xFFFF)<<32)|tic[1])) LOG("swr-probe: draw samples a missing texture gva=%llx tic0=%x\n",(unsigned long long)((u64)(tic[2]&0xFFFF)<<32)|tic[1],tic[0]&0x7FFFF);
+    if(t && t->levels>1 && probe_once(9,((u64)(tic[2]&0xFFFF)<<32)|tic[1])) LOG("swr-probe: sampler on %ux%u levels=%u lod[%u..%u] base=%d apend=%u gva=%llx\n",t->w,t->h,t->levels,tsc[2]&0xFFF,(tsc[2]>>12)&0xFFF,t->abase,t->apend,(unsigned long long)t->gva);
+    u64 q1=plat_ns(); st_tb_lookup+=q1-q0;
     int unit=(stage==0? 0 : stage==4? 1 : 2)*(g_gles? 16 : 32)+i; if(!mb) glActiveTexture(GL_TEXTURE0+unit);
     /* the shader's sampler type wins */
     GLenum want= st->type==2? GL_TEXTURE_3D : st->type==3? (st->array? GL_TEXTURE_CUBE_MAP_ARRAY : GL_TEXTURE_CUBE_MAP) : st->array? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
@@ -3001,7 +3008,6 @@ static GLuint buf_cached(GLenum target, u64 start, u64 len){
   e->write_gen=g_gw_gen;
   e->cpu=cpu; e->epoch=g_submit_epoch; e->chk_epoch=g_submit_epoch; return e->id; }
 /* ============================================================ F5 frame trace */
-static int g_tr_arm, g_tr_on, g_tr_n, g_tr_img; static FILE* g_tr;
 static Tex* g_tr_tex[2048]; static int g_tr_ntex;
 static u64 g_tr_sh[1024]; static int g_tr_nsh;
 static GLuint g_tr_fb, g_tr_tx;
@@ -3060,7 +3066,7 @@ static void tr_textures(GpuChannel* ch, int stage, Sh* sh){
       (unsigned long long)(((u64)(tic[2]&0xFFFF)<<32)|tic[1]),(tic[0]>>19)&0xFFF,t? (t->is_rt? "RT" : "tex") : "NULL",tr_tex_id(t),t?t->w:0,t?t->h:0,tsc[0],tsc[1],tsc[2],tic[3],tic[4],tic[5],tic[6],tic[7]); } }
 
 static void tr_draw(GpuChannel* ch, Sh* vs, Sh* fs, u64 vsa, u64 fsa, int indexed, u32 topology, u32 count, u32 instances){
-  if(!g_tr_on || g_tr_n>=6000) return; u32* r=ch->r3d; g_tr_n++;
+  if(!g_tr_on || g_tr_n>=(g_tr_until? 300000u : 6000u)) return; u32* r=ch->r3d; g_tr_n++;
   float vt[6]; memcpy(vt,&r[0x280],24); float ref; memcpy(&ref,&r[0x4C4],4);
   trace_note("#%d DRAW vs=%016llx fs=%016llx count=%u inst=%u topo=%u idx=%d\n",g_tr_n,(unsigned long long)vs->hash,(unsigned long long)fs->hash,count,instances,topology,indexed);
   for(int i=0;i<g_nrt;i++) if(g_rt[i]) trace_note("  rt%d %llx %ux%u fmt=%x%s\n",i,(unsigned long long)g_rt[i]->gva,g_rt[i]->w,g_rt[i]->h,g_rt[i]->fkey,
@@ -3114,7 +3120,8 @@ static void trace_frame(void){
           for(u32 y=0;y<oh;y++) for(u32 x=0;x<ow;x++) memcpy(o+((size_t)y*ow+x)*4,px+((size_t)y*st*w+x*st)*4,4); free(px); ok=1; } }
       if(ok){ char p[160]; snprintf(p,sizeof p,"captures/traces/tex%03d_%llx_%ux%u_f%x%s.ppm",i,(unsigned long long)t->gva,t->w,t->h,t->fkey,t->is_rt?"_rt":""); tr_save(p,o,ow,oh); }
       free(o); }
-    fclose(g_tr); g_tr=NULL; g_tr_on=0; LOG("trace: frame saved in captures/traces (%d draws, %d images)\n",g_tr_n,g_tr_img); fflush(NULL); }
+    if(g_tr_until && (u64)g_frame<g_tr_until && g_tr_n<300000){ }   /* persistent trace: stay open toward the fill moment */
+    else { fclose(g_tr); g_tr=NULL; g_tr_on=0; LOG("trace: frame saved in captures/traces (%d draws, %d images)\n",g_tr_n,g_tr_img); fflush(NULL); } }
   { static int envf=-2; if(envf==-2){ const char* e=getenv("SWR_TRACE"); envf= e? atoi(e) : -1; } if(envf>=0 && (int)g_frame==envf) g_tr_arm=1; }
   if(g_tr_arm){ g_tr_arm=0; plat_mkdir("captures"); plat_mkdir("captures/traces"); g_tr=fopen("captures/traces/trace.txt","w");
     g_tr_on= g_tr!=NULL; g_tr_n=0; g_tr_img=0; g_tr_ntex=0; g_tr_nsh=0;
@@ -3221,6 +3228,10 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
         (r[0x800]&1)?" VertexA":"",(r[0x810]&1)?" VertexB":"",(r[0x820]&1)?" TessCtrl":"",(r[0x830]&1)?" TessEval":"",(r[0x840]&1)?" Geometry":"",(r[0x850]&1)?" Fragment":""); } } trace_note("DRAW SKIPPED: link failed vs=%016llx fs=%016llx\n",(unsigned long long)vs->hash,(unsigned long long)fs->hash); return; } }
   g_draw_layered=vs->si.writes_layer || (gs && gs->si.writes_layer);
   TM(TM_STATE,bind_framebuffer(ch));
+  /* probe 7: a draw into a multi-level texture is how the game's post chains fill their sources */
+  if(g_nrt && g_rt[0] && g_rt[0]->levels>1 && probe_once(7,g_rt[0]->gva)){
+    LOG("swr-probe: draw into %ux%u levels=%u is_rt=%d gva=%llx\n",g_rt[0]->w,g_rt[0]->h,g_rt[0]->levels,g_rt[0]->is_rt,(unsigned long long)g_rt[0]->gva);
+    g_tr_arm=1;   /* trace that frame: the fill op's full draw list and state */ }
   if(g_nrt && g_rt[0]){ g_last_cw=g_rt[0]->w; g_last_ch=g_rt[0]->h; }
   { extern int g_opt_shadows; /* shadows=0: skip depth-only passes at a different size (shadow maps) */
     if(!g_opt_shadows && !g_nrt && g_zt && (g_zt->w!=g_last_cw || g_zt->h!=g_last_ch)){ trace_note("DRAW SKIPPED: shadow\n");
