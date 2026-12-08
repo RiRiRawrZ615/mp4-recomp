@@ -2777,7 +2777,12 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
         if(hh!=t->hash){ t->hash=hh; tex_upload(t); t->stable=0; t->frame_checked=g_frame; static int said; if(said<4){ said++; LOG("gpu: texture %ux%u at %llx: more mip levels resident (TIC), reloaded\n",t->w,t->h,(unsigned long long)t->gva); } } }
       t->rmin_seen=rm; }
     { static int off=-1; if(off<0) off=getenv("SWR_NO_TIC_MINMIP")!=NULL; u32 rmin=tic[7]&0xF;
-      if(!off && t && rmin && !t->is_rt && rmin<t->levels){ int b= t->apend? t->abase : 0; if((int)rmin>b){ u32 want=(u32)((int)rmin-b)<<8; if((tsc[2]&0xFFF)<want) tsc[2]=(tsc[2]&~0xFFFu)|want; } } }
+      if(!off && t && rmin && !t->is_rt && rmin<t->levels){ int b= t->apend? t->abase : 0; if((int)rmin>b){ u32 want=(u32)((int)rmin-b)<<8; if((tsc[2]&0xFFF)<want) tsc[2]=(tsc[2]&~0xFFFu)|want; } }
+      /* A chain drawn a level at a time reads only the level above: the TIC's resident range says which (Prime 4's 1024x512
+         bloom/exposure pyramid: 0-0, 1-1, 2-2...). Without this the size of the target picked the level being drawn, whose
+         own copy from the last frame was black, so the whole chain stayed black and glass refraction read black from it */
+      if(!off && t && t->is_rt && t->levels>1){ u32 rmax=(tic[7]>>4)&0xF; if(rmin>=t->levels) rmin=t->levels-1; if(rmax>=t->levels) rmax=t->levels-1; if(rmax<rmin) rmax=rmin;
+        u32 lo=rmin<<8, hi=rmax<<8; if((tsc[2]&0xFFF)<lo) tsc[2]=(tsc[2]&~0xFFFu)|lo; if(((tsc[2]>>12)&0xFFF)>hi) tsc[2]=(tsc[2]&~0xFFF000u)|(hi<<12); } }
     u64 q2=plat_ns(); st_tb_rest+=q2-q1; if(mb) sids[i]=sampler_get(tsc); else glBindSampler(unit,sampler_get(tsc)); st_tb_samp+=plat_ns()-q2;
     /* TIC swizzle */
     if(t && (t->target==want || (t->view && t->view_target==want))){ static const GLint sw[8]={GL_ZERO,GL_ZERO,GL_RED,GL_GREEN,GL_BLUE,GL_ALPHA,GL_ONE,GL_ONE};
