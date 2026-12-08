@@ -71,10 +71,10 @@ int g_diag_draws; static u64 g_gpu_busy; static u64 st_tex_ok, st_tex_null, st_t
 u64 gpu_busy_ns(void){ return __atomic_load_n(&g_gpu_busy,__ATOMIC_RELAXED); }
 extern u32 g_submit_epoch;
 /* swr-probe: one log line per texture per event class, hunting what fills the bloom/exposure source */
-static u64 g_pv[2048]; static int g_pn; static u32 g_ptot;
+static u64 g_pv[4096]; static int g_pn; static u32 g_ptot;
 static int probe_once(int cls, u64 gva){ u64 key=gva|((u64)cls<<56);
   for(int i=0;i<g_pn;i++) if(g_pv[i]==key) return 0;
-  if(g_pn<2048) g_pv[g_pn++]=key; if(g_ptot++>4000) return 0; return 1; }
+  if(g_pn<4096) g_pv[g_pn++]=key; if(g_ptot++>20000) return 0; return 1; }
 static int g_tr_arm, g_tr_on, g_tr_n, g_tr_img; static FILE* g_tr; static u64 g_tr_until;   /* F5/persistent frame trace (used below and from tex_upload) */
 static u64 st_compiling, st_cb_skip, st_cb_bytes, st_vb_hashed, st_vb_up, st_tex_up; static u64 st_noshader, st_shfail, st_noprog, st_nort, st_drawn, st_clears, st_pres_rt, st_pres_cpu, st_shaders;
 extern int g_opt_res;
@@ -1072,6 +1072,8 @@ static Tex* tex_from_tic_(u32* tic){
   if(type==3){ d=6; } else if(type==8){ d=d*6; }
   GlFmt f=tic_format(tic[0],srgb);
   if(levels>1 && probe_once(1,gva)) LOG("swr-probe: TIC %ux%u levels=%u type=%u fmt0=%x astc=%d\n",w,h,levels,type,tic[0]&0x7FFFF,f.astc);
+  /* build 4: the create decision for the fill-source class, accepted or rejected, with the bytes it was judged on */
+  if(levels>1 && !f.astc && probe_once(10,gva)) LOG("swr-probe: TIC-resolve %ux%u levels=%u fmt0=%x bpp=%u srgb=%d -> %s\n",w,h,levels,tic[0]&0x7FFFF,f.bpp,srgb, f.bpp? "accept" : "REJECT as garbage");
   /* garbage TIC (bad format, null address, silly size): return null instead of trying to upload
      hundreds of MB of junk */
   if(!f.bpp || !gva || w>16384 || h>16384 || d>2048 || levels>15){ return NULL; }
