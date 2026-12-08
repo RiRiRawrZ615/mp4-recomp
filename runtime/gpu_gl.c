@@ -75,7 +75,7 @@ static u64 g_pv[4096]; static int g_pn; static u32 g_ptot;
 static int probe_once(int cls, u64 gva){ u64 key=gva|((u64)cls<<56);
   for(int i=0;i<g_pn;i++) if(g_pv[i]==key) return 0;
   if(g_pn<4096) g_pv[g_pn++]=key; if(g_ptot++>20000) return 0; return 1; }
-static int g_tr_arm, g_tr_on, g_tr_n, g_tr_img; static FILE* g_tr; static u64 g_tr_until;   /* F5/persistent frame trace (used below and from tex_upload) */
+static int g_tr_arm, g_tr_on, g_tr_n, g_tr_img; static FILE* g_tr; static u64 g_tr_until; static u64 g_tr_img_until;   /* F5/persistent frame trace (used below and from tex_upload) */
 static u64 st_compiling, st_cb_skip, st_cb_bytes, st_vb_hashed, st_vb_up, st_tex_up; static u64 st_noshader, st_shfail, st_noprog, st_nort, st_drawn, st_clears, st_pres_rt, st_pres_cpu, st_shaders;
 extern int g_opt_res;
 static float g_scale=1.0f;       /* internal res scale, 0.25..4 */
@@ -1036,7 +1036,9 @@ static Tex* tex_from_tic(u32* tic){
   u32 k=(tic[1]^(tic[1]>>9)^tic[0]^(tic[2]<<7)^tic[4]^(tic[5]<<3))&511;
   static int off=-1; if(off<0) off=getenv("SWR_NO_TEX_MEMO")!=NULL;
   u64 video_gen=video_write_generation();
-  if(!off && g_tdc[k].video_gen==video_gen && g_tdc[k].gen==g_tmap_gen && g_tdc[k].frame==(u32)g_frame && !memcmp(g_tdc[k].tic,tic,32)){ st_tdc_hit++; return g_tdc[k].t; }
+  if(!off && g_tdc[k].video_gen==video_gen && g_tdc[k].gen==g_tmap_gen && g_tdc[k].frame==(u32)g_frame && !memcmp(g_tdc[k].tic,tic,32)){
+    if(g_tdc[k].t && g_tdc[k].t->levels>1 && probe_once(11,g_tdc[k].t->gva)) LOG("swr-probe: TIC memo-hit %ux%u levels=%u gva=%llx\n",g_tdc[k].t->w,g_tdc[k].t->h,g_tdc[k].t->levels,(unsigned long long)g_tdc[k].t->gva);
+    st_tdc_hit++; return g_tdc[k].t; }
   Tex* t=tex_from_tic_(tic); st_tdc_miss++;
   /* tex_from_tic_ may have bumped the generation itself, cache under the new one */
   g_tdc[k].video_gen=video_gen; g_tdc[k].gen=g_tmap_gen; g_tdc[k].frame=(u32)g_frame; memcpy(g_tdc[k].tic,tic,32); g_tdc[k].t=t; return t; }
@@ -3097,13 +3099,14 @@ static void trace_frame(void){
           if(px){ glBindTexture(t->target,t->id); glPixelStorei(GL_PACK_ALIGNMENT,4); glGetTexImage(t->target,0,GL_RGBA,GL_FLOAT,px); snprintf(pth,sizeof pth,"captures/traces/raw_%llx_%ux%u_gl.f32",(unsigned long long)t->gva,t->w,t->h); FILE* f=fopen(pth,"wb"); if(f){ fwrite(px,4,n,f); fclose(f); } free(px); mb_reset(); }
           u8* g=gmem_ptr(t->gva,t->size); snprintf(pth,sizeof pth,"captures/traces/raw_%llx_%ux%u_mem.bin",(unsigned long long)t->gva,t->w,t->h); if(g){ FILE* f=fopen(pth,"wb"); if(f){ fwrite(g,1,t->size,f); fclose(f); } }
           trace_note("   raw dump: %ux%ux%u size %llu\n",t->w,t->h,t->d,(unsigned long long)t->size); } }
-      if(!t->f.depth && !t->f.is_int && !t->f.compressed && (u64)t->w*t->h*t->d<=4096 && !g_gles && (t->target==GL_TEXTURE_2D || t->target==GL_TEXTURE_3D)){
+      if(!t->f.depth && !t->f.is_int && !t->f.compressed && (u64)t->w*t->h*t->d<=4096 && !g_gles && g_frame<g_tr_img_until && (t->target==GL_TEXTURE_2D || t->target==GL_TEXTURE_3D)){
         /* small textures (exposure, LUTs): first texel + average */
         u32 W=t->is_rt? SC(t->w) : t->w, H=t->is_rt? SC(t->h) : t->h, D= t->target==GL_TEXTURE_3D? t->d : 1; float* px=malloc((size_t)W*H*D*16);
         if(px){ glBindTexture(t->target,t->id); glPixelStorei(GL_PACK_ALIGNMENT,4); glGetTexImage(t->target,0,GL_RGBA,GL_FLOAT,px); double m[4]={0};
           for(u32 k=0;k<W*H*D;k++) for(int c=0;c<4;c++) m[c]+=px[k*4+c];
           trace_note("   texel0=(%.4g,%.4g,%.4g,%.4g) mean=(%.4g,%.4g,%.4g,%.4g)\n",px[0],px[1],px[2],px[3],m[0]/(W*H*D),m[1]/(W*H*D),m[2]/(W*H*D),m[3]/(W*H*D)); free(px); mb_reset(); } }
       if(t->f.depth || t->f.is_int || (t->target!=GL_TEXTURE_2D && t->target!=GL_TEXTURE_2D_ARRAY)) continue;
+      if(g_frame>=g_tr_img_until) continue;   /* image dumps only in a trace's first two frames: per-frame readbacks cost seconds (the 1-2 FPS runs) */
       /* GPU downsizes to max 512 and we read only that; layer 0 for arrays */
       u32 w=t->is_rt? SC(t->w) : t->w, h=t->is_rt? SC(t->h) : t->h;
       u32 st=1; while(w/st>512 || h/st>512) st*=2; u32 ow=w/st? w/st : 1, oh=h/st? h/st : 1;
@@ -3126,7 +3129,7 @@ static void trace_frame(void){
     else { fclose(g_tr); g_tr=NULL; g_tr_on=0; LOG("trace: frame saved in captures/traces (%d draws, %d images)\n",g_tr_n,g_tr_img); fflush(NULL); } }
   { static int envf=-2; if(envf==-2){ const char* e=getenv("SWR_TRACE"); envf= e? atoi(e) : -1; } if(envf>=0 && (int)g_frame==envf) g_tr_arm=1; }
   if(g_tr_arm){ g_tr_arm=0; plat_mkdir("captures"); plat_mkdir("captures/traces"); g_tr=fopen("captures/traces/trace.txt","w");
-    g_tr_on= g_tr!=NULL; g_tr_n=0; g_tr_img=0; g_tr_ntex=0; g_tr_nsh=0;
+    g_tr_on= g_tr!=NULL; g_tr_n=0; g_tr_img=0; g_tr_ntex=0; g_tr_nsh=0; g_tr_img_until=g_frame+2;
     for(int k=0;k<TEXH;k++) for(Tex* t=texh[k];t;t=t->next) t->tr_last=0;
     LOG("trace: recording the next frame...\n"); }
 }
