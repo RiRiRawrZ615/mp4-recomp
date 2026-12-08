@@ -302,7 +302,9 @@ static void keep_frame(unsigned char** pl, SBufferInfo* bi){
 #include "vp9video.inc"
 #endif
 
+volatile unsigned long long g_video_last_ns;   /* last video decode (plat_ns): the shader load waits and the pre-build stay off while a video plays */
 static void nvdec_execute(u32* r){
+  g_video_last_ns=plat_ns();
   { static int said; if(said<4){ said++; LOG("video: NVDEC job, control params %08x (codec %u)\n",r[0x400/4],r[0x400/4]&0xF); } }
 #ifdef SWR_HAVE_VP9
   if(vp9_job(r,r[0x400/4]&0xF)) return;      /* a VP9 frame of a .webm the game read: decoded with libvpx */

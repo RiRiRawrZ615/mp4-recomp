@@ -1640,6 +1640,10 @@ static Tex* rt_texture(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth){
    or slice by slice (base layer @0x208). backed by a 3D/array texture that 3D/array TICs at the same
    address then use directly (32^3 LUTs) */
 static u64 st_rt_vol, st_waited; int g_draw_layered;
+static int g_lf_light, g_lf_run, g_lf_reveal; static u64 g_lf_wait_ns;   /* load-screen detector (frame_stats) */
+static u64 st_lf_waits, st_lf_wait_ns;   /* draws that waited for shaders on light frames, and how long */
+static u64 st_dw_waits, st_dw_ns;   /* draws in play that waited for their shaders instead of being skipped */
+static int getenv_cached_nolw(void){ static int v=-1; if(v<0) v=getenv("SWR_LOAD_WAIT")==NULL; return v; }
 
 static Tex* rt_vol(Tex* t, u32 dep, int is3d){
   GLenum tg= is3d? GL_TEXTURE_3D : GL_TEXTURE_2D_ARRAY; Tex* v=t->vol; u32 sw=SC(t->w), sh=SC(t->h);
@@ -3083,7 +3087,30 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
   int must_wait=0;
   { u32 ctl=r[0x487]; if((ctl&15)>=1){ u32* q=&r[0x200+((ctl>>4)&7)*0x10];
       if(q[0]|q[1]){ if(((q[5]>>16)&1) || (q[6]&0xFFFF)>1 || (q[2] && q[3] && q[2]<=64 && q[3]<=64)) must_wait=1; } } }
-  if(must_wait && g_sep>0){ u64 t0=plat_ns(); while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); st_waited++; }
+  /* on a loading screen or fade (and the first frame after it) a draw waits for its shaders instead of being skipped,
+     within the frame's budget: the area appears whole instead of with missing pieces. During play nothing changes.
+     Ported from the sibling's async shader subsystem (load waits + frame hold); the g_must_wait drop-and-compile
+     wrapper arrives with the driver-parallel compile port (phase 2). */
+  extern volatile unsigned long long g_video_last_ns;
+  if(!must_wait && g_sep>0 && g_lf_light && !getenv_cached_nolw() && plat_ns()-g_video_last_ns>2000000000ull &&((vs->sps!=2 && vs->sps!=3) || (fs->sps!=2 && fs->sps!=3))){
+    u64 budget= g_lf_reveal? 1000000000ull : 250000000ull;
+    if(g_lf_wait_ns<budget){ u64 t0=plat_ns();
+      while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<budget-g_lf_wait_ns) plat_sleep_ns(500000);
+      u64 dt=plat_ns()-t0; g_lf_wait_ns+=dt; st_lf_waits++; st_lf_wait_ns+=dt; } }
+  { /* While playing too: a draw whose shader is still building waits for it, up to SWR_DRAW_WAIT_MS per frame, instead
+       of being skipped. Skipped, an object's depth pass drew but its material pass didn't, and lighting made it a flat
+       cream shape, and the skipped draws left the previous frame's pixels on screen, piling up as ghost images.
+       SWR_DRAW_WAIT_MS=0 (default): skip as before; the frame hold in present_addr covers the visual side */
+    static int budget_ms=-1; if(budget_ms<0){ const char* e=getenv("SWR_DRAW_WAIT_MS"); budget_ms= e? atoi(e) : 0; }
+    static u64 dw_ns; static u32 dw_frame;
+    if(!must_wait && g_sep>0 && budget_ms>0 && ((vs->sps!=2 && vs->sps!=3) || (fs->sps!=2 && fs->sps!=3))){
+      if(dw_frame!=g_frame){ dw_frame=g_frame; dw_ns=0; }
+      u64 budget=(u64)budget_ms*1000000ull;
+      if(dw_ns<budget){ u64 t0=plat_ns();
+        while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<budget-dw_ns) plat_sleep_ns(500000);
+        u64 dt=plat_ns()-t0; dw_ns+=dt; st_dw_waits++; st_dw_ns+=dt; } } }
+  if(must_wait && g_sep>0){ u64 t0=plat_ns(); while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); st_waited++;
+    { u64 dt=plat_ns()-t0; static int said; if(dt>100000000ull && said<200){ said++; LOG("shaders: a draw that must have its shaders waited %.0f ms (vs %016llx fs %016llx)\n",dt/1e6,(unsigned long long)vs->hash,(unsigned long long)fs->hash); } } }
   if(g_sep>0){ int rv, rf; TM(TM_SHREADY,(rv=sh_sep_ready(vs), rf=sh_sep_ready(fs)));
     if(gs && must_wait){ u64 t0=plat_ns(); while(!sh_sep_ready(gs) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); }
     if(gs && !sh_sep_ready(gs)){ st_compiling++; trace_note("DRAW SKIPPED: compiling\n"); return; }
@@ -3775,6 +3802,16 @@ static int present_addr(u64 cpu_addr, int w, int h){
   Tex* best=NULL;
   for(int k=0;k<TEXH;k++) for(Tex* t=texh[k];t;t=t->next) if(t->is_rt && gmmu_translate(t->gva)==cpu_addr){ if(!best || (t->w==(u32)w && t->h==(u32)h) || t->last_used>best->last_used) best=t; }
   trace_note("PRESENT %llx %dx%d -> %s %llx\n",(unsigned long long)cpu_addr,w,h,best?"rt":"(none, CPU)",(unsigned long long)(best?best->gva:0));
+  { /* A frame that had draws skipped because their shaders were still building is not shown: the last whole picture
+       stays up (at most 30 frames in a row) while the game runs on. Shown, it had objects drawn without their material
+       (flat cream shapes) and old pixels where draws were missing (ghost images piling up). The game keeps its
+       pace, so the picture and the sound stay together. SWR_NO_FRAME_HOLD=1: show them as before */
+    static int on=-1; static u64 mark; static int held; static u64 st_held, st_shown; if(on<0) on=!getenv("SWR_NO_FRAME_HOLD");
+    u64 sk=st_compiling-mark; mark=st_compiling;
+    if(on && best && sk && held<30 && g_last_present_tex){ held++; st_held++;
+      static u64 lt; u64 now=plat_ns(); if(now-lt>10000000000ull){ lt=now; LOG("shaders: %llu frames with draws still building were held back (the last whole picture stayed up)\n",(unsigned long long)st_held); }
+      best->last_used=g_frame; return 1; }
+    held=0; st_shown++; }
   if(best){ best->last_used=g_frame; g_blit_rt=1; blit_to_screen(best->id,1,(int)best->w,(int)best->h); g_blit_rt=0; g_last_is_rt=1; st_pres_rt++; return 1; }
   st_pres_cpu++;
   static int said; if(said<3){ said++;
@@ -4244,6 +4281,15 @@ static void res_dyn_step(void){
 /* end of frame: was it slow, and where did the time go */
 static u64 g_idle_ns;   /* GPU thread waiting for the game's next piece of work */
 static void frame_stats(void){
+  { /* load-screen detector: gameplay draws 200-700 times a frame; loading screens, fades and the intro's video a handful.
+       Measured at the end of a frame, so it applies to the next one: after two light frames the next frame may wait for
+       its shaders (nobody sees a hitch on a loading screen), including the first full frame when the area appears, so it
+       appears whole. Budget per frame: 1 s after a real load (30+ light frames), 0.25 s after a short fade */
+    static u64 ld; u64 nd=g_draws-ld; ld=g_draws; int light= nd<40;
+    g_lf_run= light? g_lf_run+1 : 0; g_lf_light= g_lf_run>=2;
+    g_lf_reveal= g_lf_run>=30;
+    g_lf_wait_ns=0;
+    static int was; if(g_lf_light!=was){ was=g_lf_light; static int said; if(said<40 && (g_mp_on>0 || !getenv_cached_nolw())){ said++; LOG("shaders: %s (%llu draws last frame)\n",g_lf_light? "light frames (loading or fade): new shaders are built now" : "full frames again: shaders only as needed",(unsigned long long)nd); } } }
   extern volatile unsigned long long g_glq_wait_ns, g_glq_waits; extern unsigned long long g_glq_wait_max; extern const char* g_glq_wait_what; static u64 l_gw, l_gn, l_idle, l_shh, l_sht, l_shr, l_sx, l_sgw;
   u64 now=plat_ns(); if(!g_fr_t0){ g_fr_t0=now; memset(g_tm,0,sizeof g_tm); g_fr_shnew=st_sh_new; l_gw=g_glq_wait_ns; l_gn=g_glq_waits; l_idle=g_idle_ns; return; }
   u64 dt=now-g_fr_t0; g_fr_t0=now; if(dt>g_fr_max) g_fr_max=dt;
@@ -4400,7 +4446,8 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     if(cs_inflight()){ cs_complete(0); if(cs_inflight() && to_>1000000) to_=1000000; }
     Work w; u64 qw0=plat_ns(); int got=q_pop(&w,to_); g_idle_ns+=plat_ns()-qw0; if(!got){ lsfg_pump(); continue; }
     u64 t_busy0=plat_ns(),work_cpu=work_trace?plat_thread_cpu_ns():0;u32 work_frame=g_frame;
-    { extern volatile u64 g_gpu_work_t0; __atomic_store_n(&g_gpu_work_t0,t_busy0,__ATOMIC_RELEASE); }   /* main.c clock_hold: GPU work in progress */
+    { extern volatile u64 g_gpu_work_t0; __atomic_store_n(&g_gpu_work_t0,t_busy0,__ATOMIC_RELEASE); }   /* main.c clock_hold: GPU work in progress */
+
     switch(w.kind){
       case WK_SUBMIT: g_submit_epoch++; ww_poll(); { extern volatile u64 g_gpu_sub_ns; static u32 fr=~0u; if(fr!=g_frame || !g_gpu_sub_ns){ fr=g_frame; g_gpu_sub_ns=w.sub_ns; } }   /* stamp the whole frame with the time of its first submit */ { extern u64 guest_ns(void); u64 q0=guest_ns(), p0=plat_ns(); gpu_submit_now(w.ent,w.n,w.syncpt); u64 pd=plat_ns()-p0; static int said;
         if(said<60 && (q0-w.sub_ns>30000000ull || pd>30000000ull)){ said++; LOG("gpu: submit on syncpoint %u waited %.1f ms in the queue, took %.1f ms (%u entries)\n",w.syncpt,(q0-w.sub_ns)/1e6,pd/1e6,w.n); } }
@@ -4412,7 +4459,8 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
       case WK_DUMP: dump_rts(); g_tr_arm=1; break;
       case WK_SHOT: do_screenshot(w.path[0]? w.path : NULL); __atomic_store_n(&g_shot_done,w.n,__ATOMIC_SEQ_CST); break;
     }
-    { extern volatile u64 g_gpu_work_t0; extern void clock_hold_release(void); __atomic_store_n(&g_gpu_work_t0,0,__ATOMIC_RELEASE); clock_hold_release(); }
+    { extern volatile u64 g_gpu_work_t0; extern void clock_hold_release(void); __atomic_store_n(&g_gpu_work_t0,0,__ATOMIC_RELEASE); clock_hold_release(); }
+
     u64 finished=plat_ns();g_gpu_busy+=finished-t_busy0;
     if(work_trace){u64 cpu=plat_thread_cpu_ns()-work_cpu;
       fprintf(work_trace,"%d,%u,%llu,%llu,%llu,%.6f,%.6f,%.6f\n",w.kind,work_frame,(unsigned long long)w.queued_ns,(unsigned long long)t_busy0,(unsigned long long)finished,(t_busy0-w.queued_ns)/1e6,(finished-t_busy0)/1e6,cpu/1e6);
