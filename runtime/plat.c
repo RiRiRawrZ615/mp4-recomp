@@ -516,6 +516,29 @@ void plat_thread_low_priority(void){ }
 
 void plat_thread_high_priority(void){ }
 
+/* Guest priority to host priority. Game threads all start at nice 0, so during engine bursts (a button press
+   runs through the sound code in the caller's thread, and the decode and physics threads wake at once) the host
+   scheduler can starve a priority 44 guest thread for tens of milliseconds even though it outranks everything
+   else in the game. SWR_RT_THREADS=1 gives guest threads SCHED_FIFO slots best priority first, which is how the
+   console runs them; RTPRIO must be raised in limits.conf for this to work, so an unprivileged process keeps
+   today's behaviour until then. */
+#ifdef __linux__
+#include <sched.h>
+#include <errno.h>
+#include <string.h>
+void plat_thread_priority(int guest_prio){   /* guest: 0 highest, 63 lowest */
+  static int on=-1; if(on<0){ const char*e=getenv("SWR_RT_THREADS"); on=e&&e[0]?1:0; }
+  if(!on) return;
+  int span=63, top=99, rank=top-(guest_prio*top)/span; if(rank<1)rank=1;
+  struct sched_param sp={0};
+  for(int p=rank;p>=1;p--){ sp.sched_priority=p;
+    if(!sched_setscheduler(0,SCHED_FIFO,&sp)) return;
+    if(errno!=EPERM&&errno!=EACCES&&errno!=ENOSYS) break; }   /* limits reached: stop probing */
+}
+#else
+void plat_thread_priority(int guest_prio){ (void)guest_prio; }
+#endif
+
 u64 plat_thread_cpu_ns(void){ struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts); return (u64)ts.tv_sec*1000000000ull+ts.tv_nsec; }
 
 u64 plat_process_cpu_ns(void){ struct timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&ts); return (u64)ts.tv_sec*1000000000ull+ts.tv_nsec; }

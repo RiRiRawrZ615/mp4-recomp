@@ -174,7 +174,9 @@ static void thread_body(void* p){
 
 void kthread_start(KThread* t){
   t->state=1;
+  { extern void plat_thread_priority(int); plat_thread_priority(t->prio); }   /* guest priority to host scheduling when SWR_RT_THREADS=1 */
   if(plat_thread(thread_body,t,(size_t)64<<20)) fatal("could not create a system thread");
+  /* the creating host thread has no handle on the new one, so the new thread applies its own policy at entry */
 }
 
 void svc_exit_thread(KThread* t){
