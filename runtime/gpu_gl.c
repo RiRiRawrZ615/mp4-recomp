@@ -960,6 +960,12 @@ static void gl_selftest(void){
    slabs are hashed every frame in turn (a full sweep in about 16 frames) and only the changed ones are uploaded.
    SWR_NO_SLABS=1: whole uploads as before */
 static u64 st_slab_up, st_slab_ns;
+/* fill: a new volume isn't uploaded whole but left to slab_poll, slab by slab under the per-frame budget (g_slab_bud).
+   NVIDIA on Windows: a door or a load brings six such volumes at once, 210-450 ms each there even from ordinary memory,
+   a 1.5-2 s freeze; filled over about two seconds instead, the lighting completes while the game keeps running.
+   SWR_SLAB_FILL=0 / 1 turns it off / on anywhere, SWR_SLAB_MB the budget (8 MB a frame, about 13 ms on that card) */
+static u64 g_slab_bud; static u32 g_slab_bud_frame; static int g_slab_fill=-1;
+int g_opt_slab_min_mb=16, g_opt_slab_fill=-1, g_opt_slab_mb=8;   /* ini slab_min_mb / slab_fill / slab_mb */
 /* The volumes are not contiguous in host memory (their uploads read them piecewise): a slab is hashed page by page then,
    one word in 16 like fast_hash samples. With only the contiguous case handled every slab hashed to 0, no brick the game
    streamed in was ever seen, and a new area's lighting stayed empty: the arm cannon and everything lit by the volumes
@@ -970,9 +976,12 @@ static u64 slab_hash(Tex* t, u32 i){ u64 a=t->gva+(u64)i*t->slb; u8* p=gmem_ptr(
     if(cpu){ const u64* q=(const u64*)GP(cpu); for(u64 k=0;k<n/8;k+=16) h=(h^q[k])*0x100000001B3ull; } else h=(h^o)*0x100000001B3ull;
     o+=n; }
   return h; }
-static int slab_setup(Tex* t){
+static int slab_setup(Tex* t, int fill){
   static int off=-1; if(off<0) off=getenv("SWR_NO_SLABS")!=NULL;
-  if(off || t->slh || t->target!=GL_TEXTURE_3D || t->levels!=1 || !t->bl || t->size<(32u<<20) || t->f.astc || t->f.dec) return 0;
+  /* ini slab_min_mb: 19 MB volumes, re-uploaded whole five in a row at a door, were 250-350 ms freezes (MEASURED
+     2026-11-09, 47 uploads of 50-70 ms in the intro). Was 32 MB, which they just missed */
+  extern int g_opt_slab_min_mb;
+  if(off || t->slh || t->target!=GL_TEXTURE_3D || t->levels!=1 || !t->bl || t->size<((u64)g_opt_slab_min_mb<<20) || t->f.astc || t->f.dec) return 0;
   const GlFmt* f=&t->f; u32 tw=(t->w+f->bw-1)/f->bw, th=(t->h+f->bh-1)/f->bh, rowb=tw*f->bpp, lbh=0;
   u64 lsz=bl_level_size(t->w,t->h,t->d,f,t->bh,t->bd,0,&lbh);
   u32 lbd=t->bd; while(lbd>0 && t->d<=(1u<<(lbd-1))) lbd--;
@@ -981,8 +990,8 @@ static int slab_setup(Tex* t){
   if(!sb || (u64)n*sb!=lsz || n<2 || (u64)n<<lbd < t->d){ static int nd; if(nd<8){ nd++; LOG("slab layout mismatch: lsz %llu slab %llu n %u lbh %u lbd %u\n",(unsigned long long)lsz,(unsigned long long)sb,n,lbh,lbd); } return 0; }
   t->slh=malloc((size_t)n*8); if(!t->slh) return 0;
   t->nsl=n; t->slb=sb; t->slz=1u<<lbd; t->sl_lbh=lbh; t->sl_lbd=lbd; t->sl_rowb=rowb; t->sl_th=th; t->slcur=0;
-  for(u32 i=0;i<n;i++) t->slh[i]=slab_hash(t,i);
-  static int said; if(said<8){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx (%llu MB) is updated by slab: %u slabs of %u slices\n",t->w,t->h,t->d,(unsigned long long)t->gva,(unsigned long long)(t->size>>20),n,t->slz); }
+  for(u32 i=0;i<n;i++) t->slh[i]= fill? slab_hash(t,i)^1 : slab_hash(t,i);   /* fill: every slab differs, so each is uploaded */
+  static int said; if(said<8){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx (%llu MB) is updated by slab: %u slabs of %u slices%s\n",t->w,t->h,t->d,(unsigned long long)t->gva,(unsigned long long)(t->size>>20),n,t->slz,fill? ", filled over the next frames" : ""); }
   return 1; }
 static void slab_upload(Tex* t, u32 i){
   u32 z0=i*t->slz, nz=t->slz; if(z0>=t->d) return; if(z0+nz>t->d) nz=t->d-z0;
@@ -999,7 +1008,11 @@ static void slab_upload(Tex* t, u32 i){
 /* check k slabs from the cursor (k = all when the whole texture may have changed) */
 static void slab_poll(Tex* t, u32 k){
   u64 t0=plat_ns(); if(k>t->nsl) k=t->nsl; u32 changed=0;
-  for(u32 q=0;q<k;q++){ u32 i=t->slcur; t->slcur=(t->slcur+1)%t->nsl; u64 h=slab_hash(t,i); if(h!=t->slh[i]){ t->slh[i]=h; slab_upload(t,i); changed++; } }
+  if(g_slab_bud_frame!=g_frame){ g_slab_bud_frame=g_frame; const char* e=getenv("SWR_SLAB_MB"); g_slab_bud= g_slab_fill? (u64)(e? atoi(e) : 8)<<20 : ~0ull; }
+  for(u32 q=0;q<k;q++){ u32 i=t->slcur; u64 h=slab_hash(t,i);
+    if(h!=t->slh[i]){ if(g_slab_bud<t->slb) break;   /* this frame's budget is spent: the next frame goes on from this slab */
+      g_slab_bud-=t->slb; t->slh[i]=h; slab_upload(t,i); changed++; }
+    t->slcur=(t->slcur+1)%t->nsl; }
   if(changed){ t->zero3d=0; static int said; if(said<12){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx: %u of %u slabs changed, uploaded those (%.1f ms)\n",t->w,t->h,t->d,(unsigned long long)t->gva,changed,t->nsl,(plat_ns()-t0)/1e6); } }
   st_slab_ns+=plat_ns()-t0; }
 static Tex* tex_from_tic_(u32* tic);
@@ -1113,7 +1126,13 @@ static Tex* tex_from_tic_(u32* tic){
   u64 sz=0; u32 dd= target==GL_TEXTURE_3D? d : 1; for(u32 l=0;l<levels;l++) sz+=bl? bl_level_size(w,h,dd,&f,bh,bd,l,NULL) : (u64)pitch*((h+f.bh-1)/f.bh);
   if(target!=GL_TEXTURE_3D) sz*=d;
   t->size=sz; t->hash=mem_hash(gva,sz); t->frame_checked=g_frame; t->last_used=g_frame; t->dgen=g_dma_gen;
-  tex_upload(t); t->video_gen=video_surface_generation(gmem_ptr(gva,1),sz); slab_setup(t);
+  if(g_slab_fill<0){ const char* e=getenv("SWR_SLAB_FILL"); const char* ven=(const char*)glGetString(GL_VENDOR);
+    int auto_on= ven && strstr(ven,"NVIDIA")? 1 : 0;   /* the Linux ports: same whole-volume stalls were measured here */
+    g_slab_fill= e? atoi(e)!=0 : (g_opt_slab_fill>=0? g_opt_slab_fill!=0 : auto_on); }
+  /* a big volume fills in slab by slab (slab_setup) and keeps a hash per slab: the whole-texture hash isn't used for it */
+  int slf= g_slab_fill && slab_setup(t,1);
+  if(!slf){ t->hash=mem_hash(gva,sz); tex_upload(t); slab_setup(t,0); }
+  t->video_gen=video_surface_generation(gmem_ptr(gva,1),sz);
   return t; }
 
 /* ============================================================ samplers */

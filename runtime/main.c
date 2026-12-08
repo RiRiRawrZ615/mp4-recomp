@@ -360,7 +360,10 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"video_block_copy")) g_opt_video_block_copy=atoi(v)!=0;
     else if(!strcmp(k,"audio_eos_sample_count")) {}   /* always on since v0.3.1: old .ini values (often 0) are ignored */
     else if(!strcmp(k,"audio_surround_downmix")) g_opt_audio_surround_downmix=atoi(v)!=0;
-    else if(!strcmp(k,"clock_hold")) g_opt_clock_hold=atoi(v);
+    else if(!strcmp(k,"clock_hold")) g_opt_clock_hold=atoi(v);
+    else if(!strcmp(k,"slab_fill")){ extern int g_opt_slab_fill; g_opt_slab_fill=atoi(v); }
+    else if(!strcmp(k,"slab_mb")){ extern int g_opt_slab_mb; g_opt_slab_mb=atoi(v); }
+    else if(!strcmp(k,"slab_min_mb")){ extern int g_opt_slab_min_mb; g_opt_slab_min_mb=atoi(v); }
     else if(!strcmp(k,"resolution")){ g_opt_resf=(float)atof(v); if(g_opt_resf<0.25f) g_opt_resf=0.25f; if(g_opt_resf>4) g_opt_resf=4; }
     else if(!strcmp(k,"shadows")) g_opt_shadows=atoi(v);
     else if(!strcmp(k,"profile")) g_opt_prof=atoi(v);
@@ -442,7 +445,10 @@ static const IniOpt INI_GRAPHICS[]={
   {NULL,NULL,NULL}};
 static const IniOpt INI_PERF[]={
   {"audio_surround_downmix","1","1 = mix all six audio channels into the stereo output, as the console does (0 = front left/right only: no center channel, so no dialogue)"},
-  {"clock_hold","1","1 = the game's clock waits while the GPU is stuck (a shader built on the spot): a cutscene pauses for a\n;   moment instead of racing to catch up, and its sound stays with the picture. 0 = off"},
+  {"clock_hold","1","1 = the game's clock waits while the GPU is stuck (a shader built on the spot): a cutscene pauses for a\n;   moment instead of racing to catch up, and its sound stays with the picture. 0 = off"},
+  {"slab_fill","-1","1 = big 3D volumes (the lighting bricks a new area streams in) fill in slab by slab under a per-frame\n;   budget instead of one whole upload: no multi-second freeze at a door or an area load. 0 = whole uploads as before.\n;   -1 (default) = on NVIDIA cards, off elsewhere"},
+  {"slab_mb","8","Per-frame megabyte budget for slab filling (SWR_SLAB_MB overrides)"},
+  {"slab_min_mb","16","Smallest 3D texture that uses slab updates and filling, in megabytes"},
   {"cheat_missiles","0","1 = cheat: Missiles don't decrease (a hook of the GBAtemp code for this game build)"},
   {"cheat_super_shot","0","1 = cheat: Super shots don't decrease (a hook of the GBAtemp code for this game build)"},
   {"cheat_large_shot","0","1 = cheat: Large shots don't decrease (a hook of the GBAtemp code for this game build)"},
