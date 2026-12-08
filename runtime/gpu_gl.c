@@ -1152,6 +1152,7 @@ extern int g_glsl_version;
 struct WJob;
 typedef struct Sh { u64 hash; u32 key2; int stage; GLuint gl; ShaderInfo si; struct Sh* next; int failed; char* src;
   GLuint sp; GLint uloc; int sps; struct WJob* sj; u32 clen; u64 qh; float lu[4]; int lu_ok; u64 skey; int xfb; struct WJob* sj_up;
+  GLuint pp; u64 pkey; u64 pt0; volatile int pflag; int pidx;   /* pp: one the driver is still compiling (sps 4) */
   u32 ia_req; u32 ia_last[64]; int ia_n; GLuint ia_sp; } Sh;   /* ia_req: the instanced attributes it was translated for, ia_last: the swr_iap last set on ia_sp (shader.h) */   /* sp: this shader's own separable program */
 static Sh* shh[1024];
 /* per-address cache. shader_hash walks the whole program (~50us per stage per draw on big shaders),
@@ -1516,8 +1517,36 @@ static int g_sep=-1; static GLuint g_pipe; static int g_pipe_on; static GLuint g
 static void prog_u4(GLuint p, GLint loc, int which, const float* v){ if(loc==ULOC_LAZY) glq_prog_uniform_named(p,which,v); else glProgramUniform4fv(p,loc,1,v); }
 static void sh_uloc(Sh* s){u64 start=plat_ns(); s->uloc= s->sp? ULOC_LAZY : -1;shader_uniform_ns+=plat_ns()-start; }
 
+/* Driver-parallel compile (async shader subsystem phase 2, ported from the sibling): a draw that reaches a shader
+   the driver has not built yet starts the compile on the driver's threads and comes back (sps 4 below); completion
+   is polled off the GL thread (pc_step, every 4th presented frame), so the GL thread never blocks in
+   glGetProgramiv while the driver's compiler runs. A draw that must have its shader now (g_must_wait: table draws
+   at level load, load-screen waits) drops the queued compile and builds it directly (sps 4 branch). Rate limit
+   SWR_COMPILES_PER_FRAME (default 2) keeps a burst of new compiles from freezing the GL thread (NVIDIA parses
+   each glCompileShader on it, 20-170 ms; a burst of dozens was a 1-1.5 s freeze). */
+typedef struct { GLuint p; volatile int* flag; } PcEnt;
+static Sh* g_pc[1024]; static int g_pc_n; static int g_must_wait;
+static u32 g_par_built; static u64 g_par_max; static u32 g_cpf_frame, g_cpf_n;   /* draws' new compiles this frame */
+typedef void (APIENTRY* PFN_GPIV_)(GLuint,GLenum,GLint*);
+static void e_pcheck(void* a){   /* on the GL thread */
+  static PFN_GPIV_ gp; if(!gp) gp=(PFN_GPIV_)backend_gl_proc("glGetProgramiv");
+  int n=*(int*)a; PcEnt* e=(PcEnt*)((char*)a+16);
+  for(int i=0;i<n;i++){ GLint d=0; gp(e[i].p,0x91B1 /* GL_COMPLETION_STATUS_KHR */,&d);
+    if(d){ GLint ok=0; gp(e[i].p,GL_LINK_STATUS,&ok); __atomic_store_n(e[i].flag,ok? 1 : 2,__ATOMIC_RELEASE); } } }
+static void pc_step(void){   /* GPU thread, every 4th frame: on NVIDIA the GL thread's glGetProgramiv waits while the
+     driver's compile threads hold its compiler (the sibling measured e_pcheck at 224 ms on average, 49 times in a session) */
+  if(g_frame&3) return;
+  int n=0; for(int i=0;i<g_pc_n;i++) if(!__atomic_load_n(&g_pc[i]->pflag,__ATOMIC_ACQUIRE)) n++;
+  if(!n) return;
+  extern void* glq_alloc(size_t sz, size_t extra, void (*ex)(void*)); extern void glq_commit(void); extern int glq_active(void);
+  size_t sz=16+(size_t)n*sizeof(PcEnt); char* a= glq_active()? (char*)glq_alloc(sz,0,e_pcheck) : (char*)malloc(sz);
+  *(int*)a=n; PcEnt* e=(PcEnt*)(a+16); int k=0;
+  for(int i=0;i<g_pc_n && k<n;i++) if(!__atomic_load_n(&g_pc[i]->pflag,__ATOMIC_ACQUIRE)){ e[k].p=g_pc[i]->pp; e[k].flag=&g_pc[i]->pflag; k++; }
+  if(glq_active()) glq_commit(); else { e_pcheck(a); free(a); } }
+static void pc_drop(Sh* s){ for(int i=0;i<g_pc_n;i++) if(g_pc[i]==s){ g_pc[i]=g_pc[--g_pc_n]; return; } }
+
 static int sh_sep_ready(Sh* s){
-  if(s->sps>=2){ if(s->sj_up){ int st=__atomic_load_n(&s->sj_up->state,__ATOMIC_ACQUIRE);   /* drawn with the pre-built stand-in: swap in the real one once built */
+  if(s->sps==2 || s->sps==3){ if(s->sj_up){ int st=__atomic_load_n(&s->sj_up->state,__ATOMIC_ACQUIRE);   /* drawn with the pre-built stand-in: swap in the real one once built */
       if(st){ struct WJob* j=s->sj_up; s->sj_up=NULL; if(st==1 && j->prog){ s->sp=j->prog; s->lu_ok=0; sh_uloc(s); pack_add_sh(j->key,s); } free(j); } }
     return 1; }
   if(s->sps==1){ int st=__atomic_load_n(&s->sj->state,__ATOMIC_ACQUIRE); if(!st) return 0;
@@ -1527,6 +1556,29 @@ static int sh_sep_ready(Sh* s){
       static int nd; if(nd<16 && s->src){ nd++; plat_mkdir("captures"); plat_mkdir("captures/failed"); char fp[200];
         snprintf(fp,sizeof fp,"captures/failed/%016llx_%s.glsl",(unsigned long long)s->hash,s->stage==ST_VS?"vs":"fs"); FILE* f=fopen(fp,"w"); if(f){ fputs(s->src,f); fclose(f); } } }
     free(j); sh_uloc(s); return 1; }
+  if(s->sps==4){ /* the driver is compiling it (GL_KHR_parallel_shader_compile): drawn once it is done */
+    int fl=__atomic_load_n(&s->pflag,__ATOMIC_ACQUIRE);
+    if(!fl && (g_must_wait || s->pidx<0)){ GLint done=0; glGetProgramiv(s->pp,0x91B1 /* GL_COMPLETION_STATUS_KHR */,&done);   /* must have it now, or not in the list */
+      if(done){ GLint ok=0; glGetProgramiv(s->pp,GL_LINK_STATUS,&ok); fl= ok? 1 : 2; } }
+    if(!fl && g_must_wait){ /* still in the driver's queue but needed now: drop it and compile it directly (below) */
+      if(s->pidx>=0) pc_drop(s); glDeleteProgram(s->pp); s->pp=0; s->sps=0; return sh_sep_ready(s); }
+    if(!fl) return 0;
+    if(s->pidx>=0) pc_drop(s);
+    GLuint p=s->pp; s->pp=0;
+    if(fl!=1){ char e[2048]; e[0]=0; glGetProgramInfoLog(p,sizeof e,NULL,e); WARN("shader %016llx (stage %d) failed to compile: %s\n",(unsigned long long)s->hash,s->stage,e); glDeleteProgram(p); s->sp=0; s->sps=3;
+      static int nd; if(nd<16 && s->src){ nd++; plat_mkdir("captures"); plat_mkdir("captures/failed"); char fp[200];
+        snprintf(fp,sizeof fp,"captures/failed/%016llx_%s.glsl",(unsigned long long)s->hash,s->stage==ST_VS?"vs":"fs"); FILE* f=fopen(fp,"w"); if(f){ fputs(s->src,f); fclose(f); } }
+      return 1; }
+    binary_save(p,s->pkey,1); s->sp=p; s->sps=2; sh_uloc(s); pack_add_sh(s->pkey,s);
+    { u64 dt=plat_ns()-s->pt0; __atomic_add_fetch(&g_cmp_ns,dt,__ATOMIC_RELAXED); __atomic_add_fetch(&g_cmp_n,1,__ATOMIC_RELAXED); g_par_built++; if(dt>g_par_max) g_par_max=dt;
+      /* slow driver builds (one took 24 s in the desert, its draws skipped all that time): which shader, how big, and its
+         GLSL in captures/slow_shaders/ to see what makes the driver work so hard */
+      if(dt>1000000000ull){ static int ns_; size_t len= s->src? strlen(s->src) : 0;
+        LOG("shaders: %s %016llx took the driver %.1f s to build (%zu bytes of GLSL)\n",s->stage==ST_VS?"VS":s->stage==ST_GS?"GS":"FS",(unsigned long long)s->hash,dt/1e9,len);
+        if(ns_<32 && s->src){ ns_++; plat_mkdir("captures"); plat_mkdir("captures/slow_shaders"); char fp[200];
+          snprintf(fp,sizeof fp,"captures/slow_shaders/%016llx_%s.glsl",(unsigned long long)s->hash,s->stage==ST_VS?"vs":"fs");
+          FILE* f=fopen(fp,"w"); if(f){ fputs(s->src,f); fclose(f); } } } }
+    return 1; }
   s->sps=3; if(s->failed || !s->src) return 1;
   u64 key=sh_key(s); pcache_init();
   static int tsi=-1; if(tsi<0) tsi=getenv("SWR_TEST_STANDIN")!=NULL;   /* test only: every pre-built shader goes the stand-in way */
@@ -1551,7 +1603,22 @@ static int sh_sep_ready(Sh* s){
           static int said; if(said<4){ said++; LOG("shaders: %016llx (indirect branch) drawn with the pre-built version while its own compiles\n",(unsigned long long)s->hash); } return 1; }
         free(u); warm_stage_put(fk,fp,ful); } } }
   struct WJob* j=calloc(1,sizeof *j); j->vs=s->src; j->key=key; j->keep=1; j->sep=1; j->stype= s->stage==ST_VS? GL_VERTEX_SHADER : s->stage==ST_GS? GL_GEOMETRY_SHADER : GL_FRAGMENT_SHADER;
-  if(g_worker==1 && !g_sync_draws && wr_push(&wq_hi,j)){ s->sj=j; s->sps=1; return 0; }
+  if(g_par>0 && !g_sync_draws && !g_must_wait){ /* at most g_cpf new ones a frame: NVIDIA parses each on the GL thread
+       (glCompileShader 20-170 ms), and a burst of dozens at once was a 1-1.5 s freeze; the rest wait a frame or two.
+       SWR_COMPILES_PER_FRAME=n, 0 = no limit */
+    static int cpf=-1; if(cpf<0){ const char* e=getenv("SWR_COMPILES_PER_FRAME"); cpf= e? atoi(e) : 2; }
+    if(g_cpf_frame!=g_frame){ g_cpf_frame=g_frame; g_cpf_n=0; }
+    if(cpf>0 && g_cpf_n>=(u32)cpf){ free(j); s->sps=0; return 0; }   /* not started yet: sps 0 so the next frame starts it */
+    g_cpf_n++;
+  }
+  if(g_par>0 && !g_sync_draws && !g_must_wait){ /* the driver compiles in parallel: start it and draw once it is done
+       (sps 4 above) instead of waiting here or compiling inline, 100-500 ms each. A draw that must have its shader now
+       (g_must_wait) skips both blocks and compiles inline right here. */
+    GLuint a=glCreateShader(j->stype); const char* s1=s->src; sh_source(a,s1); glCompileShader(a);
+    GLuint p=glCreateProgram(); glAttachShader(p,a); p_glProgramParameteri(p,0x8258,GL_TRUE); if(g_pcache>0) p_glProgramParameteri(p,GL_PROGRAM_BINARY_RETRIEVABLE_HINT,GL_TRUE);
+    glLinkProgram(p); glDeleteShader(a);   /* flagged: freed together with the program */
+    s->pp=p; s->pkey=key; s->pt0=plat_ns(); s->sps=4; s->pflag=0; s->pidx=-1; if(g_pc_n<1024){ g_pc[g_pc_n++]=s; s->pidx=1; }   /* pidx -1: list full, asked directly */
+    free(j); return 0; }
   /* no compile thread, do it inline */
   u64 inline_start=plat_ns();
   GLuint a=glCreateShader(j->stype); const char* s1=s->src; sh_source(a,s1); glCompileShader(a);
@@ -3094,9 +3161,9 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
   extern volatile unsigned long long g_video_last_ns;
   if(!must_wait && g_sep>0 && g_lf_light && !getenv_cached_nolw() && plat_ns()-g_video_last_ns>2000000000ull &&((vs->sps!=2 && vs->sps!=3) || (fs->sps!=2 && fs->sps!=3))){
     u64 budget= g_lf_reveal? 1000000000ull : 250000000ull;
-    if(g_lf_wait_ns<budget){ u64 t0=plat_ns();
+    if(g_lf_wait_ns<budget){ u64 t0=plat_ns(); g_must_wait=1;   /* no frame presents during the spin, so pc_step cannot run: sps 4 shaders check completion directly while waited for */
       while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<budget-g_lf_wait_ns) plat_sleep_ns(500000);
-      u64 dt=plat_ns()-t0; g_lf_wait_ns+=dt; st_lf_waits++; st_lf_wait_ns+=dt; } }
+      g_must_wait=0; u64 dt=plat_ns()-t0; g_lf_wait_ns+=dt; st_lf_waits++; st_lf_wait_ns+=dt; } }
   { /* While playing too: a draw whose shader is still building waits for it, up to SWR_DRAW_WAIT_MS per frame, instead
        of being skipped. Skipped, an object's depth pass drew but its material pass didn't, and lighting made it a flat
        cream shape, and the skipped draws left the previous frame's pixels on screen, piling up as ghost images.
@@ -3106,13 +3173,13 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
     if(!must_wait && g_sep>0 && budget_ms>0 && ((vs->sps!=2 && vs->sps!=3) || (fs->sps!=2 && fs->sps!=3))){
       if(dw_frame!=g_frame){ dw_frame=g_frame; dw_ns=0; }
       u64 budget=(u64)budget_ms*1000000ull;
-      if(dw_ns<budget){ u64 t0=plat_ns();
+      if(dw_ns<budget){ u64 t0=plat_ns(); g_must_wait=1;
         while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<budget-dw_ns) plat_sleep_ns(500000);
-        u64 dt=plat_ns()-t0; dw_ns+=dt; st_dw_waits++; st_dw_ns+=dt; } } }
-  if(must_wait && g_sep>0){ u64 t0=plat_ns(); while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); st_waited++;
+        g_must_wait=0; u64 dt=plat_ns()-t0; dw_ns+=dt; st_dw_waits++; st_dw_ns+=dt; } } }
+  if(must_wait && g_sep>0){ u64 t0=plat_ns(); g_must_wait=1; while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); g_must_wait=0; st_waited++;
     { u64 dt=plat_ns()-t0; static int said; if(dt>100000000ull && said<200){ said++; LOG("shaders: a draw that must have its shaders waited %.0f ms (vs %016llx fs %016llx)\n",dt/1e6,(unsigned long long)vs->hash,(unsigned long long)fs->hash); } } }
   if(g_sep>0){ int rv, rf; TM(TM_SHREADY,(rv=sh_sep_ready(vs), rf=sh_sep_ready(fs)));
-    if(gs && must_wait){ u64 t0=plat_ns(); while(!sh_sep_ready(gs) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); }
+    if(gs && must_wait){ u64 t0=plat_ns(); g_must_wait=1; while(!sh_sep_ready(gs) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); g_must_wait=0; }
     if(gs && !sh_sep_ready(gs)){ st_compiling++; trace_note("DRAW SKIPPED: compiling\n"); return; }
     if(gs && !gs->sp) gs=NULL;   /* failed to compile: draw without it, as before */
     if(!rv || !rf){ st_compiling++; trace_note("DRAW SKIPPED: compiling\n"); return; }
@@ -4452,9 +4519,9 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
       case WK_SUBMIT: g_submit_epoch++; ww_poll(); { extern volatile u64 g_gpu_sub_ns; static u32 fr=~0u; if(fr!=g_frame || !g_gpu_sub_ns){ fr=g_frame; g_gpu_sub_ns=w.sub_ns; } }   /* stamp the whole frame with the time of its first submit */ { extern u64 guest_ns(void); u64 q0=guest_ns(), p0=plat_ns(); gpu_submit_now(w.ent,w.n,w.syncpt); u64 pd=plat_ns()-p0; static int said;
         if(said<60 && (q0-w.sub_ns>30000000ull || pd>30000000ull)){ said++; LOG("gpu: submit on syncpoint %u waited %.1f ms in the queue, took %.1f ms (%u entries)\n",w.syncpt,(q0-w.sub_ns)/1e6,pd/1e6,w.n); } }
         cs_kick_async(); free(w.ent); cs_submit_done(w.syncpt,w.incs); break;
-      case WK_PRESENT_CPU: trace_note("PRESENT CPU image %dx%d\n",w.w,w.h); present_cpu(w.px,w.w,w.h); free(w.px); g_frame++; aj_drain(); gw_sync(); gw_writeback(); oq_poll(); bp_trim(); gpu_evict_step(); frame_stats(); trace_frame(); break;
+      case WK_PRESENT_CPU: trace_note("PRESENT CPU image %dx%d\n",w.w,w.h); present_cpu(w.px,w.w,w.h); free(w.px); g_frame++; pc_step(); aj_drain(); gw_sync(); gw_writeback(); oq_poll(); bp_trim(); gpu_evict_step(); frame_stats(); trace_frame(); break;
       case WK_PRESENT_ADDR: if(!present_addr(w.addr,w.w,w.h)){ extern void vi_convert_cpu(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, u32* out);
-          u32* px=malloc((size_t)w.w*w.h*4); vi_convert_cpu(w.addr,w.w,w.h,w.n,(w.fmt>>8)&15,(w.fmt>>12)&15,w.fmt&0xFF,px); present_cpu(px,w.w,w.h); free(px); } g_frame++; dlg_frame(); aj_drain(); gw_sync(); gw_writeback(); oq_poll(); bp_trim(); gpu_evict_step(); frame_stats(); trace_frame(); break;
+          u32* px=malloc((size_t)w.w*w.h*4); vi_convert_cpu(w.addr,w.w,w.h,w.n,(w.fmt>>8)&15,(w.fmt>>12)&15,w.fmt&0xFF,px); present_cpu(px,w.w,w.h); free(px); } g_frame++; pc_step(); dlg_frame(); aj_drain(); gw_sync(); gw_writeback(); oq_poll(); bp_trim(); gpu_evict_step(); frame_stats(); trace_frame(); break;
       case WK_SYNC: pm_lock(&g_ql);__atomic_store_n(w.done,1,__ATOMIC_RELEASE);pc_broadcast(&g_frame_consumed_cv);pm_unlock(&g_ql);break;
       case WK_DUMP: dump_rts(); g_tr_arm=1; break;
       case WK_SHOT: do_screenshot(w.path[0]? w.path : NULL); __atomic_store_n(&g_shot_done,w.n,__ATOMIC_SEQ_CST); break;
