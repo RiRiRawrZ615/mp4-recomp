@@ -124,6 +124,73 @@ static float abiquad(AVoice*v,const u8*vi,u32 channel,float value){
     if(!isfinite(y))y=0;h[1]=h[0];h[0]=value;h[3]=h[2];h[2]=y;value=y;}return value;
 }
 #ifndef SWR_AUDIO_TEST
+/* Issue 28 instrumentation, second pass. Run A (the frame replay in pattern.csv, replay presses
+   only, one row per mixed chunk) settles the volume side of the report: across 22351 rows the
+   game's requested final mix volume, the volume the mixer used and the final multiplier were
+   1.000000 in every row, and 109 chunks still ducked (36 events, 5 to 55 ms long, 12 to 41 dB
+   deep, no chunk over 7.7% zero samples). So the drop is not a gain applied to the mix: the mix
+   received less content. This pass measures what feeds the mix, still one row per chunk: how many
+   sample frames the playing voices handed over and how loud they were, the game's per-voice volume
+   field, the voice events that can take content away (a reinitialized state at vi[8], a stop at
+   vi[0xA]==1, buffer pops at vi[0x159], new work-buffer submissions), the level of the six buffers
+   the device actually reads (astereo_sample takes its samples out of mix 0's input slots, chosen by
+   the device sink table, so those slots are where both output channels come from), the lowest
+   volume any used mix asked for, and the command block's section sizes, so a game table change and
+   a parse change both show up. Columns: ns, tick, active, voices_in, written, vsum, vsmin, vsmax,
+   pops, news, stops, subs, mixmin, mixlow, mixused, slot0..slot5, fvol, peak, cmdsize, the section
+   sizes ih1 ih2 ih3 ih4 ih5 ih6 ih7 ih9, and the ids of the voices that fed the mix.
+   SWR_AUDIO_VOL_CSV=<path> turns the rows on. SWR_AUDIO_MIX0 (hold, floorNN, a bare NN) still
+   overrides mix 0 the way it did; SWR_AUDIO_HOLD=<"all" or a list like 0,1,3> extends the same
+   modes to other buses, so a bus found late can be held or floored without another build. With no
+   variables set the mixer does the same arithmetic as before, apart from the counters. */
+static FILE*vol_csv; static u32 vol_raw[AM]; static int vol_mode,vol_init;
+static float vol_fixed,vol_prev[AM]; static u8 vol_hold[AM];
+static int keep_play;   /* SWR_AUDIO_KEEP_PLAY: ride a brief play==1 park before clearing buffers */
+static u8 play_cnt[AV];
+static double vol_vsum; static u64 vol_written,vol_pops,vol_news,vol_stops,vol_subs;
+static float vol_vsmin,vol_vsmax; static u32 vol_aids[24],vol_naids;
+static void vol_setup(void){ if(vol_init) return; vol_init=1; vol_fixed=-1.f;
+  for(u32 i=0;i<AM;i++){ vol_raw[i]=0x3f800000; vol_prev[i]=1.f; vol_hold[i]=0; }
+  const char*c=getenv("SWR_AUDIO_VOL_CSV");
+  if(c&&*c){vol_csv=fopen(c,"w");
+    if(vol_csv)fprintf(vol_csv,"ns,tick,active,voices_in,written,vsum,vsmin,vsmax,pops,news,stops,subs,"
+      "mixmin,mixlow,mixused,slot0,slot1,slot2,slot3,slot4,slot5,fvol,peak,cmdsize,"
+      "ih1,ih2,ih3,ih4,ih5,ih6,ih7,ih9,aids\n");}
+  const char*m=getenv("SWR_AUDIO_MIX0");
+  if(m&&*m){ if(!strcmp(m,"hold"))vol_mode=1;
+    else if(!strncmp(m,"floor",5))vol_mode=3,vol_fixed=atoi(m+5)/100.f;
+    else vol_mode=2,vol_fixed=atoi(m)/100.f; vol_hold[0]=1; }
+  { const char*k=getenv("SWR_AUDIO_KEEP_PLAY"); keep_play = k&&*k ? atoi(k) : 0; }
+  const char*h=getenv("SWR_AUDIO_HOLD");   /* "all", or which buses the modes apply to: "0,1,3" */
+  if(h&&*h){ if(!vol_mode)vol_mode=1;
+    if(!strcmp(h,"all")){ for(u32 i=0;i<AM;i++)vol_hold[i]=1; }
+    else for(const char*p=h;*p;){ int id=atoi(p); if(id>=0&&id<AM)vol_hold[id]=1;
+      while(*p&&*p!=','&&*p!=';')p++; if(*p)p++; } } }
+static float vol_gate(int id,float ask){ if(id<0||id>=AM)return ask; memcpy(&vol_raw[id],&ask,4);
+  if(!vol_mode||!vol_hold[id])return ask;
+  switch(vol_mode){ case 1: if(ask<vol_prev[id])ask=vol_prev[id]; vol_prev[id]=ask; return ask;
+    case 2: return vol_fixed; default: return ask<vol_fixed?vol_fixed:ask; } }
+static float vol_ask(int id){ float f; memcpy(&f,&vol_raw[id],4); return isfinite(f)?f:0; }
+static void vol_acc_reset(void){ vol_vsum=0; vol_written=0; vol_pops=0; vol_news=0; vol_stops=0;
+  vol_subs=0; vol_vsmin=1.f; vol_vsmax=-1.f; vol_naids=0; }
+static void vol_log(const ARenderer*r,const u32*ih,u64 size,u32 nvoices,u32 active,float fvol,float peak){
+  /* the six buffers the device reads: astereo_sample takes its samples from mix 0's input slots */
+  float s[6]={0}; for(u32 c=0;c<r->sink_count&&c<6;c++){ u32 source=r->sink_inputs[c]; if(source>=24)continue;
+    double sum=0; for(int n=0;n<AF;n++){ double a=r->samples[(size_t)source*AF+n]; sum+=a*a; }
+    s[c]=(float)sqrt(sum/AF); }
+  float minask=1.f; u32 low=0,used=0;
+  for(u32 i=0;i<AM;i++){ if(!r->mix[i].valid||!r->mix[i].used)continue; used++; float a=vol_ask((int)i);
+    if(a<minask)minask=a; if(a<0.99f)low++; }
+  char ids[24*5+1]; int p=0; ids[0]=0;
+  for(u32 k=0;k<vol_naids&&p+6<(int)sizeof ids;k++)p+=snprintf(ids+p,sizeof ids-p,"%s%u",k?",":"",vol_aids[k]);
+  fprintf(vol_csv,"%lld,%llu,%u,%u,%llu,%.6g,%.6f,%.6f,%llu,%llu,%llu,%llu,%.6f,%u,%u,"
+    "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%llu,%u,%u,%u,%u,%u,%u,%u,%u,%s\n",
+    (long long)plat_ns(),(unsigned long long)r->ticks,active,(unsigned)nvoices,
+    (unsigned long long)vol_written,vol_vsum,vol_naids?vol_vsmin:0.f,vol_naids?vol_vsmax:0.f,
+    (unsigned long long)vol_pops,(unsigned long long)vol_news,(unsigned long long)vol_stops,
+    (unsigned long long)vol_subs,minask,low,used,
+    s[0],s[1],s[2],s[3],s[4],s[5],fvol,peak,(unsigned long long)size,
+    ih[1],ih[2],ih[3],ih[4],ih[5],ih[6],ih[7],ih[9],ids); }
 static void aoutput(const i16*pcm){
 #ifdef _WIN32
   enum {NB=32};static HWAVEOUT device;static WAVEHDR headers[NB];static i16 samples[NB][AF*2];static u8 busy[NB];
@@ -203,7 +270,7 @@ static void aroutes(ARenderer*r,const u32*ih,const u8*input,u64 size){
   off+=ih[4]+(u64)ih[3]+ih[5]+ih[9];if(off+ih[6]>size)return;
   u32 count=ih[6]/0x930;const u8*p=input+off;
   if(ih[6]>=0x20&&(ih[6]-0x20)%0x930==0){count=au32(p+4);if(count>(ih[6]-0x20)/0x930)return;p+=0x20;}
-  for(u32 i=0;i<count;i++,p+=0x930){u32 id=au32(p+0x10);if(id>=AM)continue;AMix*m=&r->mix[id];m->valid=1;m->used=p[0xC];m->count=au32(p+8);if(m->count>24)m->count=24;m->volume=af32(p);m->dest=au32(p+0x924);memcpy(m->matrix,p+0x24,sizeof m->matrix);}
+  for(u32 i=0;i<count;i++,p+=0x930){u32 id=au32(p+0x10);if(id>=AM)continue;AMix*m=&r->mix[id];m->valid=1;m->used=p[0xC];m->count=au32(p+8);if(m->count>24)m->count=24;m->volume=vol_gate((int)id,af32(p));m->dest=au32(p+0x924);memcpy(m->matrix,p+0x24,sizeof m->matrix);}
   off+=ih[6];if(off+ih[7]>size)return;
   for(u32 i=0;i<ih[7]/0x140;i++){p=input+off+i*0x140;if(p[0]==1&&p[1]){u32 count=au32(p+0x120);if(count>AC)count=AC;r->sink_count=count;memcpy(r->sink_inputs,p+0x124,count);
     const float defaults[4]={1.f,.707f,.251f,.707f};
@@ -312,6 +379,8 @@ static void audio_eos_env(void){ static int done; if(!done){ done=1; if(getenv("
 /* 1: take the update's voice changes and report status, but mix nothing (main.c audren_update: no 5 ms has passed) */
 int g_audio_status_only;
 void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,u32 count,u8*status){
+  vol_setup();
+  if(vol_csv)vol_acc_reset();   /* one chunk's counters, cleared before the voices are mixed */
   audio_eos_env();
   if(!o->u[4]){ARenderer*r=calloc(1,sizeof *r);if(!r)return;r->voices=calloc(AV,sizeof(AVoice));r->samples=calloc(AM*24*AF,sizeof(float));if(!r->voices||!r->samples){free(r->voices);free(r->samples);free(r);return;}o->u[4]=(u64)(size_t)r;}
   ARenderer*r=(ARenderer*)(size_t)o->u[4];aroutes(r,ih,input,size);aroute_trace(r,ih,input,size,voices,count);memset(r->samples,0,AM*24*AF*sizeof(float));u32 active=0;
@@ -319,23 +388,31 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
      by id let each of them clear voice 0 ("not in use"). In Metroid Prime 4 that is the music's left channel: 5 ms of
      every 4.8 s buffer played, the rest dropped, so the sound came out of the right side only */
   for(u32 i=0;i<count;i++){const u8*vi=voices+i*0x170;u32 id=au32(vi)&(AV-1);AVoice*v=&r->voices[i&(AV-1)];u8 in_use=vi[9],play=vi[0xA];
-    if(vi[8]){atrace_voice("new",id,v,vi,NULL);aclear(v,1);memset(v,0,sizeof *v);}
+    if(vi[8]){if(vol_csv)vol_news++;atrace_voice("new",id,v,vi,NULL);aclear(v,1);memset(v,0,sizeof *v);}
     if(!in_use){if(v->nq){atrace_voice("unused",id,v,vi,NULL);aclear(v,1);}v->was_playing=0;}
     else{
       u32 head=au32(vi+0x40)&3;
       for(u32 x=0;x<4;x++){int slot=(head+x)&3;const u8*wb=vi+0x60+slot*0x38;
         if(wb[0x1A])v->submitted[slot]=0;
-        else if(au64(wb)&&au64(wb+8)&&!v->submitted[slot]){v->submitted[slot]=1;atrace_voice("submit",id,v,vi,wb);ABuffer b=adecode(v,vi,wb,slot);
+        else if(au64(wb)&&au64(wb+8)&&!v->submitted[slot]){v->submitted[slot]=1;if(vol_csv)vol_subs++;atrace_voice("submit",id,v,vi,wb);ABuffer b=adecode(v,vi,wb,slot);
           if(b.pcm&&v->nq<8)v->q[v->nq++]=b;else{free(b.pcm);v->consumed++;if(!v->format_warned){v->format_warned=1;WARN("audio: voice %u buffer rejected, format=%u channels=%u start=%d end=%d bytes=%llu\n",id,vi[0xB],au32(vi+0x18),ai32(wb+0x10),ai32(wb+0x14),(unsigned long long)au64(wb+8));}}}}
+      if(vol_csv)vol_pops+=vi[0x159];   /* buffers the game asked to drop: each one resets the cursor */
       for(u8 n=vi[0x159];n&&v->nq;n--){apop(v);v->position=0;}
-      if(play==1&&v->was_playing){atrace_voice("stop",id,v,vi,NULL);aclear(v,1);memset(v->filter,0,sizeof v->filter);}
+      if(play==1&&v->was_playing){
+        /* SWR_AUDIO_KEEP_PLAY=N: the game parks voices for one or a few updates when it handles input; on the
+           console the hardware still plays the queued samples across such a park. Ride it: clear only after N
+           consecutive parked updates, so a brief park keeps feeding and a real stop still clears. */
+        if(keep_play){ if(play_cnt[id]<keep_play){ play_cnt[id]++; if(vol_csv)vol_stops++; atrace_voice("stop-deferred",id,v,vi,NULL); }
+          else { if(vol_csv)vol_stops++; atrace_voice("stop",id,v,vi,NULL); aclear(v,1); memset(v->filter,0,sizeof v->filter); } }
+        else { if(vol_csv)vol_stops++; atrace_voice("stop",id,v,vi,NULL); aclear(v,1); memset(v->filter,0,sizeof v->filter); } }
+      if(play!=1)play_cnt[id]=0;
       v->was_playing=play!=1;
       if(play==0&&v->nq&&o->u[3]==0&&!g_audio_status_only){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
         double step=(double)rate*pitch/48000.0;u32 mix=au32(vi+0x58),spl=au32(vi+0x5C);
         const ASplit*st= mix>=AM&&spl<ASI&&r->split[spl].count? &r->split[spl] : NULL;   /* routed through a splitter */
         if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
         if(!r->logged_voice){r->logged_voice=1;LOG("audio: first voice %u, format %u, %u channels, %u Hz, volume %.3f, mix %u, %u buffers\n",id,vi[0xB],au32(vi+0x18),rate,volume,mix,v->nq);}
-        for(int n=0;n<AF&&v->nq;n++){ABuffer*b=&v->q[0];u32 at=(u32)v->position;if(at>=b->frames)at=b->frames-1;u32 next=at+1;if(next>=b->frames)next=b->loop?0:at;float fraction=(float)(v->position-at);
+        u32 fed=0;for(int n=0;n<AF&&v->nq;n++){fed++;ABuffer*b=&v->q[0];u32 at=(u32)v->position;if(at>=b->frames)at=b->frames-1;u32 next=at+1;if(next>=b->frames)next=b->loop?0:at;float fraction=(float)(v->position-at);
           for(u32 ch=0;ch<b->channels;ch++){float value=b->pcm[at*b->channels+ch]+(b->pcm[next*b->channels+ch]-b->pcm[at*b->channels+ch])*fraction;value=abiquad(v,vi,ch,value)*volume;
             if(st){for(u32 k=ch;k<st->count;k+=b->channels){if(st->ids[k]>=ASD)continue;const ADest*d=&r->dest[st->ids[k]];if(!d->used||d->mix>=AM||!r->mix[d->mix].valid)continue;
                 u32 dc=r->mix[d->mix].count>24?24:r->mix[d->mix].count;for(u32 dst=0;dst<dc;dst++){float gain=d->volume[dst];if(gain)r->samples[((size_t)d->mix*24+dst)*AF+n]+=value*gain;}}
@@ -349,6 +426,9 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
             if(g_opt_audio_eos_sample_count&&v->q[0].eos){v->played=(u64)v->position;v->played_fraction=v->position-v->played;}
             apop(v);}
         }
+        if(vol_csv){ if(fed){vol_written+=fed; vol_vsum+=(double)fabsf(volume)*(double)fed;}
+          if(vol_vsmin>volume)vol_vsmin=volume; if(vol_vsmax<volume)vol_vsmax=volume;
+          if(fed&&vol_naids<24)vol_aids[vol_naids++]=id; }   /* which voices fed this chunk */
       }
     }
     memcpy(status+i*16,&v->played,8);memcpy(status+i*16+8,&v->consumed,4);
@@ -365,6 +445,6 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
     {static int checked;static FILE*csv;if(!checked){checked=1;const char*e=getenv("SWR_AUDIO_MIX_CSV");if(e&&*e){csv=fopen(e,"w");if(csv)fprintf(csv,"ns,tick,active,sink_count,input,source,rms,peak\n");}}
       if(csv&&r->ticks%40==0){for(u32 ch=0;ch<r->sink_count;ch++){u32 source=r->sink_inputs[ch];if(source>=24)continue;double sum=0;float peak=0;for(int n=0;n<AF;n++){float value=r->samples[(size_t)source*AF+n]*final_volume;sum+=(double)value*value;if(fabsf(value)>peak)peak=fabsf(value);}fprintf(csv,"%llu,%llu,%u,%u,%u,%u,%.8f,%.8f\n",(unsigned long long)plat_ns(),(unsigned long long)r->ticks,active,r->sink_count,ch,source,sqrt(sum/AF),peak);}fflush(csv);}}
     for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(sample>0.9999695f)sample=0.9999695f;if(sample< -1)sample= -1;pcm[n*2+ch]=(i16)lrintf(sample*32768);}
-    aoutput(pcm);acapture(pcm);if(r->ticks%1000==0)LOG("audio: %u active voices, final mix volume %.3f, peak %.4f, sink channels %u\n",active,final_volume,peak,r->sink_count);
+    aoutput(pcm);acapture(pcm);if(vol_csv)vol_log(r,ih,size,count,active,final_volume,peak);if(r->ticks%1000==0)LOG("audio: %u active voices, final mix volume %.3f, peak %.4f, sink channels %u\n",active,final_volume,peak,r->sink_count);
   }r->ticks++;
 }
