@@ -4400,6 +4400,7 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     if(cs_inflight()){ cs_complete(0); if(cs_inflight() && to_>1000000) to_=1000000; }
     Work w; u64 qw0=plat_ns(); int got=q_pop(&w,to_); g_idle_ns+=plat_ns()-qw0; if(!got){ lsfg_pump(); continue; }
     u64 t_busy0=plat_ns(),work_cpu=work_trace?plat_thread_cpu_ns():0;u32 work_frame=g_frame;
+    { extern volatile u64 g_gpu_work_t0; __atomic_store_n(&g_gpu_work_t0,t_busy0,__ATOMIC_RELEASE); }   /* main.c clock_hold: GPU work in progress */
     switch(w.kind){
       case WK_SUBMIT: g_submit_epoch++; ww_poll(); { extern volatile u64 g_gpu_sub_ns; static u32 fr=~0u; if(fr!=g_frame || !g_gpu_sub_ns){ fr=g_frame; g_gpu_sub_ns=w.sub_ns; } }   /* stamp the whole frame with the time of its first submit */ { extern u64 guest_ns(void); u64 q0=guest_ns(), p0=plat_ns(); gpu_submit_now(w.ent,w.n,w.syncpt); u64 pd=plat_ns()-p0; static int said;
         if(said<60 && (q0-w.sub_ns>30000000ull || pd>30000000ull)){ said++; LOG("gpu: submit on syncpoint %u waited %.1f ms in the queue, took %.1f ms (%u entries)\n",w.syncpt,(q0-w.sub_ns)/1e6,pd/1e6,w.n); } }
@@ -4411,6 +4412,7 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
       case WK_DUMP: dump_rts(); g_tr_arm=1; break;
       case WK_SHOT: do_screenshot(w.path[0]? w.path : NULL); __atomic_store_n(&g_shot_done,w.n,__ATOMIC_SEQ_CST); break;
     }
+    { extern volatile u64 g_gpu_work_t0; extern void clock_hold_release(void); __atomic_store_n(&g_gpu_work_t0,0,__ATOMIC_RELEASE); clock_hold_release(); }
     u64 finished=plat_ns();g_gpu_busy+=finished-t_busy0;
     if(work_trace){u64 cpu=plat_thread_cpu_ns()-work_cpu;
       fprintf(work_trace,"%d,%u,%llu,%llu,%llu,%.6f,%.6f,%.6f\n",w.kind,work_frame,(unsigned long long)w.queued_ns,(unsigned long long)t_busy0,(unsigned long long)finished,(t_busy0-w.queued_ns)/1e6,(finished-t_busy0)/1e6,cpu/1e6);
