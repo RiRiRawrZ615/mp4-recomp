@@ -263,7 +263,7 @@ static GlFmt rt_format(u32 f){
 typedef struct Tex {
   u64 gva; u32 w, h, d, levels, target; u32 fkey; GlFmt f;
   u32 bl, bh, bd, pitch; u64 size;
-  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th;
+  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes;
   GLuint pre; u32 pre_wgen, pre_w, pre_h; int pre_lv;   /* box-averaged copy for downsampling reads at a high resolution scale */
   struct Tex* next;
   u32 lsig[16];   /* layered_from_rts: each level's source signature at its last copy */
@@ -613,6 +613,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
 
 }
 static u32 g_tex_bud_frame; static i64 g_tex_bud; static u64 st_tex_chk;
+static u32 g_dyn_bud_frame; static i64 g_dyn_bud;   /* dynamic-content refresh: own budget, so one streamed volume cannot starve it */
 
 static u64 fast_hash(const u8* p, u64 size, int sampled){
   const u64* q=(const u64*)p; u64 n=size/8, step= (sampled && n>8192)? 16 : 1;   /* sample one word per 128 bytes */
@@ -778,6 +779,7 @@ static Tex* vol_from_slices(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, GlFmt f, u32
 
 static int getenv_cached_nomip(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_RT_MIPS")!=NULL; return v; }
 static int getenv_cached_coherence(void){ static int v=-1; if(v<0) v=getenv("SWR_TEXTURE_COHERENCE_TEST")!=NULL; return v; }
+static int getenv_cached_dynrefresh(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_DYN_REFRESH")!=NULL; return v; }
 static int getenv_cached_depthregs(void){ static int v=-1; if(v<0) v=getenv("SWR_DEPTH_REGS")!=NULL; return v; }
 
 /* the render target holding face/layer y of a level: its own RT, or layer y of the level's RT drawn with all layers
@@ -1102,6 +1104,21 @@ static Tex* tex_from_tic_(u32* tic){
       if(t->frame_checked!=g_frame && tex_dma_dirty(&t->dgen,gva,t->size)){
         t->frame_checked=g_frame; u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
         if(hh!=t->hash){ t->hash=hh; tex_upload(t); t->stable=0; t->next_check=g_frame+4; }
+        return t; }
+      /* Dynamic-content refresh: small multi-level non-compressed buffers are refilled by the CPU (console NVN
+         memory is shared, so no GPU op marks the write; the bloom/exposure source re-bound under several TIC
+         sizes is one). The generic check below backs off to sampled hashes every 20-120 frames and shares a
+         budget one streamed volume can exhaust, so these can stay black for minutes while effects sample them.
+         They get a guaranteed full hash check every 4 frames on their own budget instead. SWR_NO_DYN_REFRESH=1: off */
+      if(t->frame_checked!=g_frame && !t->slh && t->levels>1 && !t->f.astc && !t->f.compressed &&
+         t->size>0 && t->size<=(8u<<20) && (i32)(g_frame-t->next_check)>=0 && !getenv_cached_dynrefresh()){
+        static int dyn_said; if(!dyn_said){ dyn_said=1; LOG("gpu: dynamic-texture refresh active for small multi-level textures (SWR_NO_DYN_REFRESH=1 disables)\n"); }
+        if(g_dyn_bud_frame!=g_frame){ g_dyn_bud_frame=g_frame; g_dyn_bud=32u<<20; }
+        t->frame_checked=g_frame; t->next_check=g_frame+4;
+        if(g_dyn_bud>=(i64)t->size){ g_dyn_bud-=(i64)t->size; st_tex_chk+=t->size;
+          u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
+          if(hh!=t->hash){ t->hash=hh; tex_upload(t); t->stable=0; t->dyn_refreshes++;
+            static int rsaid; if(rsaid<12){ rsaid++; LOG("gpu: dynamic texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } } }
         return t; }
       /* change check: frequent at first, backs off while the texture stays the same, capped in MB per frame */
       if(t->frame_checked!=g_frame && (i32)(g_frame-t->next_check)>=0){
