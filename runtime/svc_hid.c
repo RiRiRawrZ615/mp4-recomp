@@ -105,7 +105,13 @@ static void vib_set(u32 handle, const float* v){
   u32 dev=(handle>>16)&0xFF; if(dev>1) dev=1;
   for(int i=0;i<4;i++) g_vib[dev][i]= v[i]==v[i] && v[i]>0? v[i] : 0;   /* NaN or negative: silent */
   g_vib_ns[dev]=plat_ns();
-  if(!g_vib_n++) LOG("input: the game sent its first rumble (amplitudes %.2f low / %.2f high)\n",v[0],v[2]); }
+  if(!g_vib_n++) LOG("input: the game sent its first rumble (amplitudes %.2f low / %.2f high)\n",v[0],v[2]);
+  /* build 7: the title screen's A press is a deterministic rumble trigger. Log the first NON-ZERO send and a
+     5 s heartbeat while non-zero sends keep coming, so one 30 s session says whether the game ever asks for
+     rumble at all (the guest side of the chain) */
+  if(v[0]>0.0f || v[2]>0.0f){ static u64 nz_n, hb_last; u64 now=plat_ns(); nz_n++;
+    if(nz_n==1){ LOG("input: first NON-ZERO rumble send (lo %.3f hi %.3f dev %u handle %x)\n",v[0],v[2],dev,handle); hb_last=now; }
+    else if(now-hb_last>5000000000ull){ hb_last=now; LOG("input: rumble sends still non-zero (%llu total, lo %.3f hi %.3f)\n",(unsigned long long)nz_n,v[0],v[2]); } } }
 /* the pad's motors, 0..1: the heavy (low-frequency) one takes the stronger low band of the two sides, the light one
    the stronger high band. A side not refreshed for 200 ms counts as stopped (the game stops sending when it ends) */
 void hid_rumble_get(float* lo, float* hi){

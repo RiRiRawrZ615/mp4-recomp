@@ -103,7 +103,10 @@ static void pad_poll(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
                      Steam Input passes it to the haptics */
     extern void hid_rumble_get(float*,float*); float lo, hi; hid_rumble_get(&lo,&hi);
     static u16 plo=1, phi=1; static u64 last; u64 now=plat_ns(); u16 ulo=(u16)(lo*65535.0f), uhi=(u16)(hi*65535.0f);
-    if(ulo!=plo || uhi!=phi || ((ulo||uhi) && now-last>100000000ull)){ plo=ulo; phi=uhi; last=now; sdl_rumble(g,ulo,uhi,ulo||uhi? 250 : 0); } }
+    if(ulo!=plo || uhi!=phi || ((ulo||uhi) && now-last>100000000ull)){ plo=ulo; phi=uhi; last=now; int rr=sdl_rumble(g,ulo,uhi,ulo||uhi? 250 : 0);
+      /* build 7: prove the pad is actually commanded and whether SDL accepts it: log the first non-zero
+         command once and any failures (a title-screen A press makes this fire within a second of boot) */
+      static int said, fails; if(ulo||uhi){ if(!said){ said=1; LOG("controllers: rumble commanded to the pad (lo %u hi %u, SDL rc %d)\n",ulo,uhi,rr); } if(rr<0 && ++fails<=3) LOG("controllers: SDL_GameControllerRumble failed rc=%d (lo %u hi %u)\n",rr,ulo,uhi); } } }
 }
 
 /* ---------------------------------------------------------------- window */

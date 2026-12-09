@@ -1149,6 +1149,16 @@ static Tex* tex_from_tic_(u32* tic){
   /* a big volume fills in slab by slab (slab_setup) and keeps a hash per slab: the whole-texture hash isn't used for it */
   int slf= g_slab_fill && slab_setup(t,1);
   if(!slf){ t->hash=mem_hash(gva,sz); tex_upload(t); slab_setup(t,0); }
+  /* build 7: one-time content sample per multi-level memory texture: does the buffer hold data at upload time?
+     The bloom/exposure source and the atmosphere/grade family (4x4, 64x64, 128-cube, ASTC and not) upload once at
+     area load and are then never written by any GPU op, DMA or CPU change in the port; this says whether the
+     uploaded bytes were black or full, which splits "starved inputs" from "mis-rendered inputs" for the veil.
+     Capped at 40 lines and the first 2 MB per texture. */
+  if(t->levels>1 && sz>0 && sz<=(8ull<<20)){ static int msaid; if(msaid<40){ msaid++;
+    u64 sum=0, mx=0, n=0, cap=sz<(1ull<<21)? sz : (1ull<<21);
+    for(u64 o=0;o<cap;o+=4096){ u8 b[64]; gmem_read(gva+o,b,64); for(int i=0;i<64;i++){ sum+=b[i]; n++; if(b[i]>mx) mx=b[i]; } }
+    LOG("gpu: multi-level texture %ux%u levels=%u fmt=%x at %llx: %llu bytes sampled at creation, mean byte %.2f max %llu\n",
+        w,h,levels,tic[0]&0x7FFFF,(unsigned long long)gva,(unsigned long long)n,n? (double)sum/(double)n : 0.0,(unsigned long long)mx); } }
   t->video_gen=video_surface_generation(gmem_ptr(gva,1),sz);
   return t; }
 
