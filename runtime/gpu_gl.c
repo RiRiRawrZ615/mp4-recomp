@@ -129,6 +129,7 @@ static char* dlg_vs_xfb(char* src){
 
 /* ============================================================ formats */
 typedef struct { GLenum ifmt, fmt, type; u8 bpp, bw, bh, compressed, depth, is_int, astc, dec; } GlFmt;
+static const u8 ASTC_BWH[14][2]={{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
 /* GLES: anything the hw can't sample gets decoded on the CPU */
 int g_gles; static int g_has_astc, g_has_s3tc, g_has_rgtc, g_has_bptc, g_has_dp;
 extern int swr_bc_decode(int kind, const u8* src, u32 w, u32 h, u32* out);
@@ -193,12 +194,10 @@ static GlFmt tic_format(u32 w0, int srgb){
     /* GLES has no REV 16-bit packed formats, expand to RGBA8 */
     if(f==0x12||f==0x13||f==0x14||f==0x15){ r.dec= f==0x12? 10 : f==0x15? 12 : 11; r.ifmt=GL_RGBA8; r.fmt=GL_RGBA; r.type=GL_UNSIGNED_BYTE; }
     /* native ASTC on Mali/Adreno, upload compressed with all mips */
-    if(r.astc && g_has_astc){ static const u8 bwh[14][2]={{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
-      for(int k=0;k<14;k++) if(bwh[k][0]==r.bw && bwh[k][1]==r.bh){ r.ifmt=(srgb? 0x93D0 : 0x93B0)+k; r.astc=0; break; } }
+    if(r.astc && g_has_astc){       for(int k=0;k<14;k++) if(ASTC_BWH[k][0]==r.bw && ASTC_BWH[k][1]==r.bh){ r.ifmt=(srgb? 0x93D0 : 0x93B0)+k; r.astc=0; break; } }
   }
   /* desktop with hw ASTC (Intel Gen9-11 etc): upload compressed too */
-  if(!g_gles && r.astc && g_has_astc && !getenv("SWR_ASTC_CPU")){ static const u8 bwh[14][2]={{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
-    for(int k=0;k<14;k++) if(bwh[k][0]==r.bw && bwh[k][1]==r.bh){ r.ifmt=(srgb? 0x93D0 : 0x93B0)+k; r.astc=0; break; } }
+  if(!g_gles && r.astc && g_has_astc && !getenv("SWR_ASTC_CPU")){     for(int k=0;k<14;k++) if(ASTC_BWH[k][0]==r.bw && ASTC_BWH[k][1]==r.bh){ r.ifmt=(srgb? 0x93D0 : 0x93B0)+k; r.astc=0; break; } }
   r.is_int= (r.fmt==GL_RGBA_INTEGER||r.fmt==GL_RG_INTEGER||r.fmt==GL_RED_INTEGER);
   return r; }
 /* SNORM color targets aren't required to be renderable in GL. If the driver gets them wrong (see
@@ -661,6 +660,17 @@ static u64 tex_creation_ns,tex_creation_names_ns,tex_creation_storage_ns,tex_cre
 static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, GlFmt f, u32 fkey, u32 bl, u32 bh, u32 bd, u32 pitch, int is_rt){
   u64 creation_start=plat_ns(),creation_stage; tex_creation_calls++;
   g_tmap_gen++;
+  /* build 8 (veil hunt): the atmosphere/grade family (small multi-level ASTC: 4x4, 64x64, 128-cube, uploaded
+     once at area load and never written by any GPU op, DMA or CPU write again in the port) skips the driver's
+     compressed upload and decodes with the runtime's own decoder instead. The compressed path (tex_format's hw-ASTC
+     rewrite) hands the guest's raw blocks to the driver to decode at sample time; that is the prime suspect for
+     the scan/save white veil, a pure artifact per the console check. These textures are tiny, so the CPU cost at
+     area load is nothing. SWR_ASTC_HW_ATMO=1: keep the driver path */
+  { static int atmo_hw=-1; if(atmo_hw<0) atmo_hw=getenv("SWR_ASTC_HW_ATMO")!=NULL;
+    if(!atmo_hw && !f.astc && f.compressed && !f.dec && f.ifmt>=0x93B0 && f.ifmt<=0x93DD &&
+       (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128){
+      f.astc=1; f.ifmt= f.ifmt>=0x93D0 ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
+      static int msaid; if(msaid<12){ msaid++; LOG("gpu: small multi-level ASTC %ux%u levels=%u at %llx: decoded by the runtime, not the driver's compressed upload (SWR_ASTC_HW_ATMO=1 keeps the driver path)\n", w,h,levels,(unsigned long long)gva); } } }
   Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt;
   creation_stage=plat_ns();
   glGenTextures(1,&t->id); glBindTexture(target,t->id);

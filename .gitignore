@@ -47,3 +47,4 @@ ExeFS/
 RomFS/
 mods/
 runtime/fsr1_glsl.inc
+linux/appimage/cache/
