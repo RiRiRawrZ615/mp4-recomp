@@ -486,6 +486,7 @@ static int mem_nonzero(const u8* p, u64 n){ u64 i=0;
   for(;i<n;i++) if(p[i]) return 1;
   return 0; }
 static u64 st_zero3d_skip, st_zero3d_bytes;
+static int tex_atmo(const Tex* t){ return t->f.astc && (t->target==GL_TEXTURE_2D || t->target==GL_TEXTURE_CUBE_MAP) && t->levels>1 && t->w<=128 && t->h<=128; }   /* build 9: the atmosphere/grade family the veil probe targets */
 static void tex_upload_(Tex* t);
 static void tex_upload(Tex* t){ u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
 static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t->size; u64 upload_start=plat_ns(), upload_read_ns=0, upload_unpack_ns=0, upload_decode_ns=0, upload_driver_ns=0, upload_stage;
@@ -548,7 +549,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
          average and 1.4 s at worst, soft textures (glass) the player saw, and the load still took 124 ms. SWR_ASTC_SPLIT=1: on */
       static int gpu_all=-1; if(gpu_all<0) gpu_all=getenv("SWR_ASTC_SPLIT")==NULL;
       int go_async= !gpu_all && ((f->astc && t->target==GL_TEXTURE_2D && layers==1 && l+1<t->levels && a_async==(int)l && (u64)lw*lh>128u*128u && aj_on()) || (int)l<a_arr);
-      if(f->astc && t->target!=GL_TEXTURE_1D && astc_gpu_on() && !go_async){   /* decoded on the GPU into a pixel buffer, filled from it at once (astc_gl.inc) */
+      if(f->astc && t->target!=GL_TEXTURE_1D && astc_gpu_on() && !go_async && !tex_atmo(t)){   /* decoded on the GPU into a pixel buffer, filled from it at once (astc_gl.inc) */
         astc_gpu_decode(lin,lw,lh,t->target==GL_TEXTURE_3D? ld : 1,f->bw,f->bh);
         upload_decode_ns+=plat_ns()-upload_stage; upload_stage=plat_ns();
         if(t->target==GL_TEXTURE_2D) glTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,lh,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
@@ -563,6 +564,11 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
         aj_push(t,l,layer,lw,lh,f->bw,f->bh,lin,(size_t)rowb*th); if(!a_arr) a_async++;
         upload_release(&upload_decoded,dec); upload_release(&upload_linear,lin); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       if(f->astc){ for(u32 z=0;z<ld;z++) astc_decode_par(lin+(u64)z*rowb*th,lw,lh,f->bw,f->bh,dec+(u64)z*lw*lh*4); up=dec; }
+      if(tex_atmo(t)){ static int fml, fmd; u64 sr=0,sg=0,sb=0,sa=0, n=(u64)lw*lh*ld;   /* build 9: what the family's decoded pixels actually look like, per level */
+        for(u64 k=0;k<n;k++){ sr+=dec[k*4]; sg+=dec[k*4+1]; sb+=dec[k*4+2]; sa+=dec[k*4+3]; }
+        if(fml<80){ fml++; LOG("gpu: atmo-family decode %ux%u L%u of %u: mean rgb %.1f %.1f %.1f a %.1f\n", lw,lh,l,t->levels, n? (double)sr/n:0.0, n? (double)sg/n:0.0, n? (double)sb/n:0.0, n? (double)sa/n:0.0); }
+        if((l==0 || l==t->levels-1) && fmd<16){ fmd++; char pth[96]; snprintf(pth,sizeof pth,"texfam_%llx_l%u.ppm",(unsigned long long)t->gva,l);
+          FILE* fo=fopen(pth,"wb"); if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); for(u64 k=0;k<n;k++) fwrite(dec+k*4,1,3,fo); fclose(fo); } } }
       else if(f->dec){ for(u32 z=0;z<ld;z++){ u32* o=(u32*)dec+(u64)z*lw*lh; const u8* sl=lin+(u64)z*rowb*th;
         if(f->dec<10){ swr_bc_decode(f->dec,sl,lw,lh,o); }
         else { const u16* q=(const u16*)sl; for(u32 y=0;y<lh;y++) for(u32 x=0;x<lw;x++){ u32 v=q[(size_t)y*(rowb/2)+x], rr,gg,bb,aa;
@@ -1164,7 +1170,8 @@ static Tex* tex_from_tic_(u32* tic){
      area load and are then never written by any GPU op, DMA or CPU change in the port; this says whether the
      uploaded bytes were black or full, which splits "starved inputs" from "mis-rendered inputs" for the veil.
      Capped at 40 lines and the first 2 MB per texture. */
-  if(t->levels>1 && sz>0 && sz<=(8ull<<20)){ static int msaid; if(msaid<40){ msaid++;
+  int atmo_fam= t->f.astc && (t->target==GL_TEXTURE_2D||t->target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;
+  if(t->levels>1 && sz>0 && sz<=(8ull<<20)){ static int msaid, mfaid; int* mc= atmo_fam? &mfaid : &msaid; if(*mc<(atmo_fam? 200:40)){ (*mc)++;
     u64 sum=0, mx=0, n=0, cap=sz<(1ull<<21)? sz : (1ull<<21);
     for(u64 o=0;o<cap;o+=4096){ u8 b[64]; gmem_read(gva+o,b,64); for(int i=0;i<64;i++){ sum+=b[i]; n++; if(b[i]>mx) mx=b[i]; } }
     LOG("gpu: multi-level texture %ux%u levels=%u fmt=%x at %llx: %llu bytes sampled at creation, mean byte %.2f max %llu\n",

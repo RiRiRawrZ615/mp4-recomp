@@ -111,7 +111,11 @@ static void vib_set(u32 handle, const float* v){
      rumble at all (the guest side of the chain) */
   if(v[0]>0.0f || v[2]>0.0f){ static u64 nz_n, hb_last; u64 now=plat_ns(); nz_n++;
     if(nz_n==1){ LOG("input: first NON-ZERO rumble send (lo %.3f hi %.3f dev %u handle %x)\n",v[0],v[2],dev,handle); hb_last=now; }
-    else if(now-hb_last>5000000000ull){ hb_last=now; LOG("input: rumble sends still non-zero (%llu total, lo %.3f hi %.3f)\n",(unsigned long long)nz_n,v[0],v[2]); } } }
+    else if(now-hb_last>5000000000ull){ hb_last=now; LOG("input: rumble sends still non-zero (%llu total, lo %.3f hi %.3f)\n",(unsigned long long)nz_n,v[0],v[2]); } }
+  /* build 9: push the value to the pad from the game's own send context: a one-shot pulse could
+     expire inside hid_rumble_get's 200 ms window between two pad_poll samples and never be commanded (Dec 9 23:34:
+     the game sent lo 0.200 hi 0.151 and no command was ever logged). SDL's 250 ms duration self-stops short pulses. */
+  if(v[0]>0.0f || v[2]>0.0f){ extern void swr_rumble_push(void); swr_rumble_push(); } }
 /* the pad's motors, 0..1: the heavy (low-frequency) one takes the stronger low band of the two sides, the light one
    the stronger high band. A side not refreshed for 200 ms counts as stopped (the game stops sending when it ends) */
 void hid_rumble_get(float* lo, float* hi){

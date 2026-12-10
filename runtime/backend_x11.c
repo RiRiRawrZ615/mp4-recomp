@@ -62,6 +62,7 @@ static void sdl_load(void){
   for(int i=0;i<11;i++){ *f[i]=dlsym(h,n[i]); if(!*f[i]){ memset(&sdl,0,sizeof sdl); return; } }
   *(void**)&sdl_rumble=dlsym(h,"SDL_GameControllerRumble");   /* SDL 2.0.9+; optional */
   *(void**)&sdl_gctype=dlsym(h,"SDL_GameControllerTypeForIndex");
+  LOG("controllers: SDL2 ready, SDL_GameControllerRumble %s\n", sdl_rumble? "resolved":"MISSING");
   /* buttons by position like on Windows, also for Nintendo controllers that SDL would map by label */
   sdl.SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS","0");
   sdl.SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
@@ -108,6 +109,22 @@ static void pad_poll(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
          command once and any failures (a title-screen A press makes this fire within a second of boot) */
       static int said, fails; if(ulo||uhi){ if(!said){ said=1; LOG("controllers: rumble commanded to the pad (lo %u hi %u, SDL rc %d)\n",ulo,uhi,rr); } if(rr<0 && ++fails<=3) LOG("controllers: SDL_GameControllerRumble failed rc=%d (lo %u hi %u)\n",rr,ulo,uhi); } } }
 }
+
+/* build 9: the game's vibration send pushes the value to the pad immediately (svc_hid's vib_set calls this) instead
+   of waiting for a pad_poll sample inside hid_rumble_get's 200 ms freshness window. Logs the whole chain state on the
+   first push so one session says which link is dead: symbol, strength, values, SDL's return code. */
+void swr_rumble_push(void){
+  if(!sdl.Init || !sdl_rumble || !g_pad_gc) return;
+  extern void hid_rumble_get(float*,float*); extern int g_opt_rumble;
+  float lo=0, hi=0; hid_rumble_get(&lo,&hi);
+  u16 ulo=(u16)(lo*65535.0f), uhi=(u16)(hi*65535.0f);
+  static u16 plo=0xFFFF, phi=0xFFFF; static u64 last=0; u64 now=plat_ns();
+  if(ulo==plo && uhi==phi && now-last<150000000ull) return;
+  plo=ulo; phi=uhi; last=now;
+  int rr=sdl_rumble(g_pad_gc,ulo,uhi,(ulo||uhi)? 250 : 0);
+  static int said, fails;
+  if(!said){ said=1; LOG("controllers: rumble push: game lo %.3f hi %.3f -> SDL %u/%u rc %d (strength %d, attached %d)\n", lo,hi,ulo,uhi,rr,g_opt_rumble, sdl.Attached&&sdl.Attached(g_pad_gc)? 1:0); }
+  else if(rr<0 && ++fails<=3) LOG("controllers: rumble push SDL failed rc=%d (lo %u hi %u)\n",rr,ulo,uhi); }
 
 /* ---------------------------------------------------------------- window */
 static void set_fullscreen(int on){
