@@ -262,7 +262,7 @@ static GlFmt rt_format(u32 f){
 typedef struct Tex {
   u64 gva; u32 w, h, d, levels, target; u32 fkey; GlFmt f;
   u32 bl, bh, bd, pitch; u64 size;
-  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes;
+  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes; u8 atmo;
   GLuint pre; u32 pre_wgen, pre_w, pre_h; int pre_lv;   /* box-averaged copy for downsampling reads at a high resolution scale */
   struct Tex* next;
   u32 lsig[16];   /* layered_from_rts: each level's source signature at its last copy */
@@ -486,7 +486,7 @@ static int mem_nonzero(const u8* p, u64 n){ u64 i=0;
   for(;i<n;i++) if(p[i]) return 1;
   return 0; }
 static u64 st_zero3d_skip, st_zero3d_bytes;
-static int tex_atmo(const Tex* t){ return t->f.astc && (t->target==GL_TEXTURE_2D || t->target==GL_TEXTURE_CUBE_MAP) && t->levels>1 && t->w<=128 && t->h<=128; }   /* build 9: the atmosphere/grade family the veil probe targets */
+static int tex_atmo(const Tex* t){ return t->atmo; }   /* build 10: the flag tex_create sets (covers CPU, compute and driver decode modes) */
 static void tex_upload_(Tex* t);
 static void tex_upload(Tex* t){ u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
 static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t->size; u64 upload_start=plat_ns(), upload_read_ns=0, upload_unpack_ns=0, upload_decode_ns=0, upload_driver_ns=0, upload_stage;
@@ -566,8 +566,8 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       if(f->astc){ for(u32 z=0;z<ld;z++) astc_decode_par(lin+(u64)z*rowb*th,lw,lh,f->bw,f->bh,dec+(u64)z*lw*lh*4); up=dec; }
       if(tex_atmo(t)){ static int fml, fmd; u64 sr=0,sg=0,sb=0,sa=0, n=(u64)lw*lh*ld;   /* build 9: what the family's decoded pixels actually look like, per level */
         for(u64 k=0;k<n;k++){ sr+=dec[k*4]; sg+=dec[k*4+1]; sb+=dec[k*4+2]; sa+=dec[k*4+3]; }
-        if(fml<80){ fml++; LOG("gpu: atmo-family decode %ux%u L%u of %u: mean rgb %.1f %.1f %.1f a %.1f\n", lw,lh,l,t->levels, n? (double)sr/n:0.0, n? (double)sg/n:0.0, n? (double)sb/n:0.0, n? (double)sa/n:0.0); }
-        if((l==0 || l==t->levels-1) && fmd<16){ fmd++; char pth[96]; snprintf(pth,sizeof pth,"texfam_%llx_l%u.ppm",(unsigned long long)t->gva,l);
+        if(fml<80){ fml++; LOG("gpu: atmo-family decode %ux%u L%u of %u at %llx %s: mean rgb %.1f %.1f %.1f a %.1f\n", lw,lh,l,t->levels,(unsigned long long)t->gva,t->target==GL_TEXTURE_CUBE_MAP? "cube":"2d", n? (double)sr/n:0.0, n? (double)sg/n:0.0, n? (double)sb/n:0.0, n? (double)sa/n:0.0); }
+        if((l==0 || l==t->levels-1) && fmd<32){ fmd++; char pth[96]; snprintf(pth,sizeof pth,"texfam_%llx_l%u.ppm",(unsigned long long)t->gva,l);
           FILE* fo=fopen(pth,"wb"); if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); for(u64 k=0;k<n;k++) fwrite(dec+k*4,1,3,fo); fclose(fo); } } }
       else if(f->dec){ for(u32 z=0;z<ld;z++){ u32* o=(u32*)dec+(u64)z*lw*lh; const u8* sl=lin+(u64)z*rowb*th;
         if(f->dec<10){ swr_bc_decode(f->dec,sl,lw,lh,o); }
@@ -678,6 +678,7 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
       f.astc=1; f.ifmt= f.ifmt>=0x93D0 ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
       static int msaid; if(msaid<12){ msaid++; LOG("gpu: small multi-level ASTC %ux%u levels=%u at %llx: decoded by the runtime, not the driver's compressed upload (SWR_ASTC_HW_ATMO=1 keeps the driver path)\n", w,h,levels,(unsigned long long)gva); } } }
   Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt;
+  t->atmo= (f.astc || (f.compressed && f.ifmt>=0x93B0 && f.ifmt<=0x93DD)) && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;   /* build 10: the atmosphere/grade family, flagged for every decode mode */
   creation_stage=plat_ns();
   glGenTextures(1,&t->id); glBindTexture(target,t->id);
   tex_creation_names_ns+=plat_ns()-creation_stage; creation_stage=plat_ns();
@@ -1126,7 +1127,7 @@ static Tex* tex_from_tic_(u32* tic){
          sizes is one). The generic check below backs off to sampled hashes every 20-120 frames and shares a
          budget one streamed volume can exhaust, so these can stay black for minutes while effects sample them.
          They get a guaranteed full hash check every 4 frames on their own budget instead. SWR_NO_DYN_REFRESH=1: off */
-      if(t->frame_checked!=g_frame && !t->slh && t->levels>1 && !t->f.astc && !t->f.compressed &&
+      if(t->frame_checked!=g_frame && !t->slh && t->levels>1 && ((!t->f.astc && !t->f.compressed) || t->atmo) &&
          t->size>0 && t->size<=(8u<<20) && (i32)(g_frame-t->next_check)>=0 && !getenv_cached_dynrefresh()){
         static int dyn_said; if(!dyn_said){ dyn_said=1; LOG("gpu: dynamic-texture refresh active for small multi-level textures (SWR_NO_DYN_REFRESH=1 disables)\n"); }
         if(g_dyn_bud_frame!=g_frame){ g_dyn_bud_frame=g_frame; g_dyn_bud=32u<<20; }
@@ -1134,7 +1135,7 @@ static Tex* tex_from_tic_(u32* tic){
         if(g_dyn_bud>=(i64)t->size){ g_dyn_bud-=(i64)t->size; st_tex_chk+=t->size;
           u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
           if(hh!=t->hash){ t->hash=hh; tex_upload(t); t->stable=0; t->dyn_refreshes++;
-            static int rsaid; if(rsaid<12){ rsaid++; LOG("gpu: dynamic texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } } }
+            static int rsaid; if(rsaid<12){ rsaid++; LOG("gpu: %sdynamic texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->atmo? "ATMO-FAMILY ":"",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } } }
         return t; }
       /* change check: frequent at first, backs off while the texture stays the same, capped in MB per frame */
       if(t->frame_checked!=g_frame && (i32)(g_frame-t->next_check)>=0){
@@ -1170,7 +1171,7 @@ static Tex* tex_from_tic_(u32* tic){
      area load and are then never written by any GPU op, DMA or CPU change in the port; this says whether the
      uploaded bytes were black or full, which splits "starved inputs" from "mis-rendered inputs" for the veil.
      Capped at 40 lines and the first 2 MB per texture. */
-  int atmo_fam= t->f.astc && (t->target==GL_TEXTURE_2D||t->target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;
+  int atmo_fam= t->atmo;
   if(t->levels>1 && sz>0 && sz<=(8ull<<20)){ static int msaid, mfaid; int* mc= atmo_fam? &mfaid : &msaid; if(*mc<(atmo_fam? 200:40)){ (*mc)++;
     u64 sum=0, mx=0, n=0, cap=sz<(1ull<<21)? sz : (1ull<<21);
     for(u64 o=0;o<cap;o+=4096){ u8 b[64]; gmem_read(gva+o,b,64); for(int i=0;i<64;i++){ sum+=b[i]; n++; if(b[i]>mx) mx=b[i]; } }
@@ -2832,6 +2833,12 @@ static int downsample_read(const Tex* t, const ShTex* st){
      profile). Glow is soft by nature, so the averaged copy loses nothing */
   return t->w<=480 && t->h<=270; }
 
+/* build 10: dump a guest CB's floats with NaN marked, for the cube-bind probe */
+static void cb_dump_log(const char* tag, int frame, u64 gva, const float* v, int n){
+  char b[640]; int o=snprintf(b,sizeof b,"gpu: cube-bind %s frame %u cube %llx:",tag,frame,(unsigned long long)gva);
+  for(int i=0;i<n && o<(int)sizeof b-12;i++){ float f=v[i]; o+=snprintf(b+o,sizeof b-o, f!=f? " nan" : " %.4g", f); }
+  LOG("%s\n",b); }
+
 static void bind_textures(GpuChannel* ch, int stage, Sh* s){
   u32* r=ch->r3d; u32 tcb=r[0x982];
   u64 tic_base=((u64)r[0x55D]<<32)|r[0x55E], tsc_base=((u64)r[0x557]<<32)|r[0x558];
@@ -2843,6 +2850,23 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
     u32 tic_id=handle&0xFFFFF, tsc_id=(handle>>20)&0xFFF;
     u32 tic[8], tsc[8]; gmem_read(tic_base+tic_id*32ull,tic,32); gmem_read(tsc_base+tsc_id*32ull,tsc,32);
     u64 q0=plat_ns(); Tex* t=tex_from_tic(tic); u64 q1=plat_ns(); st_tb_lookup+=q1-q0;
+    /* build 10: the atmosphere effect is the game's cubemap user: when the pixel stage binds one, dump the CB slots
+       its shader reads (cb4 fog color/offset/scale, cb3.d[19..21] atmosphere direction params, cb1.d[0]) once per
+       frame: the veil's degenerate-input branch (zero direction -> 1/0 -> NaN cube fetch, wrong fog offsets) is
+       answered or excluded at the exact draws that paint it. Cap 20 frames. */
+    if(stage==4 && t && (t->target==GL_TEXTURE_CUBE_MAP || (t->view && t->view_target==GL_TEXTURE_CUBE_MAP))){
+      static int cbd_fr=-1, cbd_n;
+      if(cbd_fr!=g_frame && cbd_n<20){ cbd_fr=g_frame; cbd_n++;
+        static float v4[24], v3[12], v1[4];
+        memset(v4,0,sizeof v4); memset(v3,0,sizeof v3); memset(v1,0,sizeof v1);
+        u64 a4=g_cb.cb[4][4], a3=g_cb.cb[4][3], a1=g_cb.cb[4][1];
+        if(a4) gmem_read(a4,v4,sizeof v4);
+        if(a3 && g_cb.cbsize[4][3]>=352) gmem_read(a3+304,v3,sizeof v3);
+        if(a1) gmem_read(a1,v1,sizeof v1);
+        cb_dump_log("cb4.d0-5 fog/color/scale",g_frame,t->gva,v4,24);
+        cb_dump_log("cb3.d19-21 atmo-dir",g_frame,t->gva,v3,12);
+        cb_dump_log("cb1.d0",g_frame,t->gva,v1,4); } }
+
     int unit=(stage==0? 0 : stage==4? 1 : 2)*(g_gles? 16 : 32)+i; if(!mb) glActiveTexture(GL_TEXTURE0+unit);
     /* the shader's sampler type wins */
     GLenum want= st->type==2? GL_TEXTURE_3D : st->type==3? (st->array? GL_TEXTURE_CUBE_MAP_ARRAY : GL_TEXTURE_CUBE_MAP) : st->array? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
