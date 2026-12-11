@@ -713,6 +713,21 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
        (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128){
       f.astc=1; f.ifmt= f.ifmt>=0x93D0 ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
       static int msaid; if(msaid<12){ msaid++; LOG("gpu: small multi-level ASTC %ux%u levels=%u at %llx: decoded by the runtime, not the driver's compressed upload (SWR_ASTC_HW_ATMO=1 keeps the driver path)\n", w,h,levels,(unsigned long long)gva); } } }
+  /* build 14 (veil hunt): the BPTC family (guest 0x17/0x10/0x11 -> driver ifmt 0x8E8C-0x8E8F: BC7/BPTC-UNORM,
+     BPTC signed/unsigned float) is decoded by the runtime's own BCn decoder and uploaded as RGBA8, because the
+     NVIDIA driver REJECTS the compressed uploads (err 0x501 GL_INVALID_VALUE on levels 0-4; the texture stays
+     incomplete and samples black) even with build 12's correct 8x4 block geometry. The CPU decoder
+     (swr_bc_decode kind 7=BC7, 8=BC6H) reads the same bytes and produces correct pixels (proven by the
+     bptc-diag: the cube's L0 decodes to a plausible mean 121/121/104, the 256x256 into 3331 structured
+     colors). This rides the existing f->dec machinery exactly like the GLES non-native-BC fallback. The
+     8-bit RGBA8 clamp on BC6H HDR output is a known trade (values >1.0 clip); if the sky reads too dim or
+     flat, the next step is GL_RGBA16F float storage + a float upload. SWR_BPTC_HW=1 keeps the driver path. */
+  { static int bptc_hw=-1; if(bptc_hw<0) bptc_hw=getenv("SWR_BPTC_HW")!=NULL;
+    if(!bptc_hw && f.compressed && !f.astc && !f.dec && f.ifmt>=0x8E8C && f.ifmt<=0x8E8F){
+      f.dec= (u8)((f.ifmt==0x8E8C || f.ifmt==0x8E8D)? 7 : 8);   /* BC7 / BC6H */
+      f.ifmt= f.ifmt==0x8E8D ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
+      f.fmt=GL_RGBA; f.type=GL_UNSIGNED_BYTE;
+      static int bsaid; if(bsaid<12){ bsaid++; LOG("gpu: BPTC-family %ux%u levels=%u at %llx: decoded by the runtime's BCn decoder (kind %d), not the driver's compressed upload (SWR_BPTC_HW=1 keeps the driver path; the driver rejected it: err 0x501)\n", w,h,levels,(unsigned long long)gva,f.dec); } } }
   Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt;
   t->atmo= (f.astc || (f.compressed && ((f.ifmt>=0x93B0 && f.ifmt<=0x93DD) || (f.ifmt>=0x8E8C && f.ifmt<=0x8E8F)))) && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;   /* build 10: the atmosphere/grade family, flagged for every decode mode; build 12: the BPTC family joins, so the atmosphere cube itself gets the 4-frame refresh gate and ATMO-FAMILY tagging */
   creation_stage=plat_ns();
