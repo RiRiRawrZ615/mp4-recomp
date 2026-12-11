@@ -567,7 +567,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       if(tex_atmo(t)){ static int fml, fmd; u64 sr=0,sg=0,sb=0,sa=0, n=(u64)lw*lh*ld;   /* build 9: what the family's decoded pixels actually look like, per level */
         for(u64 k=0;k<n;k++){ sr+=dec[k*4]; sg+=dec[k*4+1]; sb+=dec[k*4+2]; sa+=dec[k*4+3]; }
         if(fml<80){ fml++; LOG("gpu: atmo-family decode %ux%u L%u of %u at %llx %s: mean rgb %.1f %.1f %.1f a %.1f\n", lw,lh,l,t->levels,(unsigned long long)t->gva,t->target==GL_TEXTURE_CUBE_MAP? "cube":"2d", n? (double)sr/n:0.0, n? (double)sg/n:0.0, n? (double)sb/n:0.0, n? (double)sa/n:0.0); }
-        if((l==0 || l==t->levels-1) && fmd<32){ fmd++; char pth[96]; snprintf(pth,sizeof pth,"texfam_%llx_l%u.ppm",(unsigned long long)t->gva,l);
+        if((l==0 || l==t->levels-1) && fmd<48){ fmd++; char pth[96]; snprintf(pth,sizeof pth,"texfam_%llx_r%u_l%u.ppm",(unsigned long long)t->gva,t->dyn_refreshes,l);   /* build 11: the refresh generation is in the name, so pre- and post-refresh pixels of a family texture coexist and can be diffed: post-refresh still magenta = decode/layout branch, post-refresh sane but veil on screen = shader/CB branch */
           FILE* fo=fopen(pth,"wb"); if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); for(u64 k=0;k<n;k++) fwrite(dec+k*4,1,3,fo); fclose(fo); } } }
       else if(f->dec){ for(u32 z=0;z<ld;z++){ u32* o=(u32*)dec+(u64)z*lw*lh; const u8* sl=lin+(u64)z*rowb*th;
         if(f->dec<10){ swr_bc_decode(f->dec,sl,lw,lh,o); }
@@ -1134,7 +1134,7 @@ static Tex* tex_from_tic_(u32* tic){
         t->frame_checked=g_frame; t->next_check=g_frame+4;
         if(g_dyn_bud>=(i64)t->size){ g_dyn_bud-=(i64)t->size; st_tex_chk+=t->size;
           u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
-          if(hh!=t->hash){ t->hash=hh; tex_upload(t); t->stable=0; t->dyn_refreshes++;
+          if(hh!=t->hash){ t->hash=hh; t->dyn_refreshes++; tex_upload(t); t->stable=0;   /* build 11: count the refresh BEFORE the re-upload, so the family ppm dumps written during it carry the new generation (_r1_) beside the creation-time ones (_r0_) instead of overwriting them */
             static int rsaid; if(rsaid<12){ rsaid++; LOG("gpu: %sdynamic texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->atmo? "ATMO-FAMILY ":"",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } } }
         return t; }
       /* change check: frequent at first, backs off while the texture stays the same, capped in MB per frame */
@@ -2860,12 +2860,28 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
         static float v4[24], v3[12], v1[4];
         memset(v4,0,sizeof v4); memset(v3,0,sizeof v3); memset(v1,0,sizeof v1);
         u64 a4=g_cb.cb[4][4], a3=g_cb.cb[4][3], a1=g_cb.cb[4][1];
-        if(a4) gmem_read(a4,v4,sizeof v4);
-        if(a3 && g_cb.cbsize[4][3]>=352) gmem_read(a3+304,v3,sizeof v3);
-        if(a1) gmem_read(a1,v1,sizeof v1);
+        u32 s4=g_cb.cbsize[4][4], s3=g_cb.cbsize[4][3], s1=g_cb.cbsize[4][1];
+        if(a4 && s4>=sizeof v4) gmem_read(a4,v4,sizeof v4);   /* build 11: size-guarded. Build 10 read cb4/cb1 unguarded: a CB smaller than the dump ran past its end into pool memory, and the garbage tail slots of the Dec 10 session (denormals, 1436, 5.369e+08) were probably this overread, not game values */
+        if(a3 && s3>=352) gmem_read(a3+304,v3,sizeof v3);
+        if(a1 && s1>=sizeof v1) gmem_read(a1,v1,sizeof v1);
         cb_dump_log("cb4.d0-5 fog/color/scale",g_frame,t->gva,v4,24);
         cb_dump_log("cb3.d19-21 atmo-dir",g_frame,t->gva,v3,12);
-        cb_dump_log("cb1.d0",g_frame,t->gva,v1,4); } }
+        cb_dump_log("cb1.d0",g_frame,t->gva,v1,4);
+        /* build 11: identify the bound cube and its sampler at the same instants. The atmosphere cube never appears in the
+           decode/ppm family lines (every one of them says 2d), so the veil's texture is either a memory cube (stale-
+           candidate: hash it at this very draw and compare with what was last uploaded) or RT-assembled (then: how many
+           mips are real vs port-generated box-filter tails), and the TSC says which LOD the shader really samples: a
+           clamp reaching past the real mips means the generated tail is what paints the veil. The Dec 2 session logged
+           exactly one such cube: "cubemap 128x128 (6 layers, 8 mips) assembled from its render targets (627a50000)". */
+        LOG("gpu: cube-bind ident frame %u cube %llx: %ux%u %s levels %u fmt %05x ifmt %x astc %u comp %u dec %u is_rt %d refreshes %u cbsizes %u/%u/%u\n",
+            g_frame,(unsigned long long)t->gva,t->w,t->h,
+            t->target==GL_TEXTURE_CUBE_MAP? "cube" : t->target==GL_TEXTURE_2D? "2d" : t->target==GL_TEXTURE_2D_ARRAY? "array" : t->target==GL_TEXTURE_3D? "3d" : t->target==GL_TEXTURE_CUBE_MAP_ARRAY? "cubearray" : "other",
+            t->levels,t->fkey,t->f.ifmt,t->f.astc,t->f.compressed,t->f.dec,t->is_rt,t->dyn_refreshes,s4,s3,s1);
+        if(!t->is_rt && t->size>0 && t->size<=(8u<<20)){ u64 hh=mem_hash(t->gva,t->size);
+          LOG("gpu: cube-bind memcheck frame %u cube %llx: memory %s the last upload (hash %llx vs %llx)\n",g_frame,(unsigned long long)t->gva, hh==t->hash? "matches":"CHANGED (the cube was stale at this draw)",(unsigned long long)hh,(unsigned long long)t->hash); }
+        if(t->is_rt) LOG("gpu: cube-bind mips frame %u cube %llx: %u of %u levels hold copied content, the rest are port-generated\n",g_frame,(unsigned long long)t->gva,t->stable,t->levels);
+        LOG("gpu: cube-bind tsc frame %u cube %llx unit %d: lod clamp %.2f..%.2f mag %d min %d mip %d wrap s%d t%d r%d\n",
+            g_frame,(unsigned long long)t->gva,i,(float)(tsc[2]&0xFFF)/256.f,(float)((tsc[2]>>12)&0xFFF)/256.f,tsc[1]&3,(tsc[1]>>4)&3,(tsc[1]>>6)&3,tsc[0]&7,(tsc[0]>>3)&7,(tsc[0]>>6)&7); } }
 
     int unit=(stage==0? 0 : stage==4? 1 : 2)*(g_gles? 16 : 32)+i; if(!mb) glActiveTexture(GL_TEXTURE0+unit);
     /* the shader's sampler type wins */
