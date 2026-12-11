@@ -609,11 +609,19 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       if(f->compressed && !f->astc && !f->dec && f->ifmt>=0x8E8C && f->ifmt<=0x8E8F){   /* build 12: BPTC-family diagnostic. The atmosphere cube (guest format 0x11, ifmt 0x8E8F) is the texture the veil's effect binds, and its family was declared 4x4 blocks while BPTC blocks are 8x4: every level was sized, copied and uploaded at double the bytes and the wrong row stride. This answers, on the same bytes: did the driver accept the compressed upload (GL error), what does the driver's decode look like (GPU readback = the pixels the shader samples), what does a correct BC6H/BC7 CPU decode look like, and what does an ASTC 4x4 CPU decode look like (the rival hypothesis for 16-byte 4x4 blocks). Files land in the game folder; cap 4 textures, level 0, face 0. SWR_BPTC_GEO4=1 restores the old geometry */
         static int bdiag_said; u32 berr=glGetError();
         if(bdiag_said<12){ bdiag_said++; LOG("gpu: bptc-diag %ux%u levels=%u at %llx layer %u L%u ifmt %x: driver compressed upload %s (err 0x%x)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,layer,l,f->ifmt,berr? "REPORTED AN ERROR":"accepted",(unsigned)berr); }
-        static int bdiag_n;
-        if(layer==0 && l==0 && bdiag_n<4 && lw>1){ bdiag_n++;
+        static int bdiag_n, bdiag_off=-1, bskip_said; if(bdiag_off<0) bdiag_off=getenv("SWR_BPTC_DIAG")!=NULL;   /* build 15.1: kill switch */
+        if(layer==0 && l==0 && bdiag_n<4 && lw>1){
+          /* build 15.1: the Dec 11 11:57 scripted run died with glibc 'corrupted size vs. prev_size' right in this
+             stage, on 620x620 - the first NON-multiple-of-8 and first non-power-of-two width the pixel stage ever
+             saw (the cube's 128 and the LUT's 256 proved safe across builds 12-14). Suspects: an edge write past
+             the exactly-sized decode buffers on an odd/partial block row. So: skip the pixel stage for dims that
+             are not clean multiples (lw%8, lh%4), pad every buffer 64 KB so any edge write lands in padding, and
+             query the GL error right after the readback so an incomplete texture's zeros are never read as content. */
+          if(bdiag_off || (lw%8) || (lh%4)){ if(bskip_said<8){ bskip_said++; LOG("gpu: bptc-diag pixel stage skipped at %llx %ux%u (off=%d lw%%8=%u lh%%4=%u): heap-corruption guard, see the build 15.1 comment\n",(unsigned long long)t->gva,t->w,t->h,bdiag_off,(unsigned)(lw%8),(unsigned)(lh%4)); } }
+          else { bdiag_n++;
           u32 kind= (f->ifmt==0x8E8C || f->ifmt==0x8E8D)? 7 : 8;   /* BC7 family / BC6H family */
           u32 lsz0=(u32)(rowb*th); double cr=0,cg=0,cbl=0,ar=0,ag=0,ab=0,gr=0,gg=0,gb=0; u64 cn=0,an=0,gn=0, neg=0, bad=0; float mn=1e30f, mx=-1e30f;
-          u32* oc=(u32*)calloc((size_t)lw*lh,4); u8* oa=(u8*)calloc((size_t)lw*lh,4); float* og=(float*)calloc((size_t)lw*lh,16); u8* g2=NULL; FILE* fo; char pth[128];
+          u32* oc=(u32*)calloc((size_t)lw*lh+16384,4); u8* oa=(u8*)calloc((size_t)lw*lh*4+65536,1); float* og=(float*)calloc((size_t)lw*lh*4+16384,4); u8* g2=NULL; FILE* fo; char pth[128];   /* build 15.1: 64 KB of padding past the exact size on every buffer; the loops index k<lw*lh so the padding is never read */
           if(oc && swr_bc_decode(kind,lin,lw,lh,oc)){ for(u32 k=0;k<lw*lh;k++){ cr+=(oc[k]&0xFF); cg+=(oc[k]>>8)&0xFF; cbl+=(oc[k]>>16)&0xFF; } cn=lw*lh;
             snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_bptc.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
             if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); for(u32 k=0;k<lw*lh;k++){ u8 px[3]; px[0]=oc[k]&0xFF; px[1]=(oc[k]>>8)&0xFF; px[2]=(oc[k]>>16)&0xFF; fwrite(px,1,3,fo); } fclose(fo); } }
@@ -622,7 +630,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
             snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_astc.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
             if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); fwrite(oa,3,(size_t)lw*lh,fo); fclose(fo); } }
           { GLenum rtf= t->target==GL_TEXTURE_CUBE_MAP? (GLenum)GL_TEXTURE_CUBE_MAP_POSITIVE_X : t->target;   /* no rebind: image functions take the face/target enum and act on the texture the upload loop already bound */
-            if(og){ glGetTexImage(rtf,0,GL_RGBA,GL_FLOAT,og); mb_reset();
+            if(og){ glGetTexImage(rtf,0,GL_RGBA,GL_FLOAT,og); { u32 rerr=glGetError(); if(rerr) LOG("gpu: bptc-diag readback %ux%u at %llx: glGetTexImage err 0x%x - the texture is incomplete or the format combo is invalid, so the gpu.ppm below is calloc zeros, NOT what the GPU holds\n",lw,lh,(unsigned long long)t->gva,(unsigned)rerr); } mb_reset();
               int hdr= f->ifmt==0x8E8E || f->ifmt==0x8E8F;
               snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_gpu.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
               if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh);
@@ -638,7 +646,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
           LOG("gpu: bptc-diag %ux%u at %llx L0 ifmt %x: cpu-as-BC%d mean %.1f %.1f %.1f (%llu px) | cpu-as-ASTC4x4 mean %.1f %.1f %.1f | gpu readback mean %.3f %.3f %.3f min %.4g max %.4g, %llu negative, %llu invalid -> bptcdiag_%llx_l0_bptc/astc/gpu.ppm\n",
               t->w,t->h,(unsigned long long)t->gva,f->ifmt,kind==7? 7 : 6, cn? cr/cn : 0,cn? cg/cn : 0,cn? cbl/cn : 0,(unsigned long long)cn,
               an? ar/an : 0,an? ag/an : 0,an? ab/an : 0, gn? gr/gn : 0,gn? gg/gn : 0,gn? gb/gn : 0,(double)mn,(double)mx,(unsigned long long)neg,(unsigned long long)bad,(unsigned long long)t->gva);
-          free(oc); free(oa); free(og); free(g2); }
+          free(oc); free(oa); free(og); free(g2); } }
       }
       if(bps>=0){ glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0); bp_done(bps); }
       upload_driver_ns+=plat_ns()-upload_stage;
@@ -747,6 +755,7 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
   if(target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) glTexStorage2D(target,levels,ifmt,sw,sh);
   else if(target==GL_TEXTURE_CUBE_MAP_ARRAY) glTexStorage3D(target,levels,ifmt,sw,sh,d*6>6? d : 6);
   else glTexStorage3D(target,levels,ifmt,sw,sh,d);
+  if(ifmt>=0x8E8C && ifmt<=0x8E8F){ u32 serr=glGetError(); if(serr){ static int ssaid; if(ssaid<8){ ssaid++; LOG("gpu: BPTC storage %ux%u levels=%u ifmt %x at %llx: glTexStorage reported err 0x%x (cleared here so later stages attribute their own errors; if this fires the texture is incomplete and every compressed upload to it fails, which is the 0x501 the diag kept showing)\n",w,h,levels,ifmt,(unsigned long long)gva,(unsigned)serr); } } }
   tex_creation_storage_ns+=plat_ns()-creation_stage;
   glTexParameteri(target,GL_TEXTURE_MAX_LEVEL,(GLint)levels-1);
   t->last_used=g_frame; u32 k=hkey(gva); t->next=texh[k]; texh[k]=t;
