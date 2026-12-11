@@ -137,6 +137,8 @@ extern int swr_bc_decode(int kind, const u8* src, u32 w, u32 h, u32* out);
 static GlFmt F(GLenum i, GLenum f, GLenum t, int bpp){ GlFmt r={i,f,t,(u8)bpp,1,1,0,0,0,0,0}; r.is_int=(f==GL_RGBA_INTEGER||f==GL_RG_INTEGER||f==GL_RED_INTEGER); return r; }
 
 static GlFmt FC(GLenum i, int bpp){ GlFmt r={i,0,0,(u8)bpp,4,4,1,0,0,0,0}; return r; }
+static GlFmt FC8(GLenum i, int bpp){ static int geo4=-1; if(geo4<0) geo4=getenv("SWR_BPTC_GEO4")!=NULL;   /* build 12: BPTC blocks are 8x4 pixels, not 4x4. FC's hardcoded 4x4 geometry sized every BPTC level at double its real bytes and copied rows at the wrong stride, so the driver's compressed upload got scrambled data. SWR_BPTC_GEO4=1 restores the old math */
+  if(geo4) return FC(i,bpp); GlFmt r={i,0,0,(u8)bpp,8,4,1,0,0,0,0}; return r; }
 
 static GlFmt FASTC(int bw, int bh){ GlFmt r={GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,16,(u8)bw,(u8)bh,1,0,0,1,0}; return r; }
 
@@ -170,9 +172,9 @@ static GlFmt tic_format(u32 w0, int srgb){
     case 0x26: r= FC(srgb? 0x8C4F : 0x83F3,16); break;
     case 0x27: r= FC(sn? 0x8DBC : 0x8DBB,8); break;
     case 0x28: r= FC(sn? 0x8DBE : 0x8DBD,16); break;
-    case 0x17: r= FC(srgb? 0x8E8D : 0x8E8C,16); break;
-    case 0x10: r= FC(0x8E8E,16); break;
-    case 0x11: r= FC(0x8E8F,16); break;
+    case 0x17: r= FC8(srgb? 0x8E8D : 0x8E8C,16); break;   /* build 12: 8x4 blocks */
+    case 0x10: r= FC8(0x8E8E,16); break;   /* build 12: 8x4 blocks */
+    case 0x11: r= FC8(0x8E8F,16); break;   /* build 12: 8x4 blocks; the atmosphere cube's format */
     case 0x40: r=FASTC(4,4); break; case 0x50: r=FASTC(5,4); break; case 0x41: r=FASTC(5,5); break; case 0x51: r=FASTC(6,5); break;
     case 0x42: r=FASTC(6,6); break; case 0x55: r=FASTC(8,5); break; case 0x52: r=FASTC(8,6); break; case 0x44: r=FASTC(8,8); break;
     case 0x56: r=FASTC(10,5); break; case 0x57: r=FASTC(10,6); break; case 0x53: r=FASTC(10,8); break; case 0x45: r=FASTC(10,10); break;
@@ -604,6 +606,40 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
         else if(t->target==GL_TEXTURE_3D) glTexSubImage3D(GL_TEXTURE_3D,l,0,0,0,lw,lh,ld,fm,ty,up);
         else if(t->target==GL_TEXTURE_1D) glTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,1,fm,ty,up);
       }
+      if(f->compressed && !f->astc && !f->dec && f->ifmt>=0x8E8C && f->ifmt<=0x8E8F){   /* build 12: BPTC-family diagnostic. The atmosphere cube (guest format 0x11, ifmt 0x8E8F) is the texture the veil's effect binds, and its family was declared 4x4 blocks while BPTC blocks are 8x4: every level was sized, copied and uploaded at double the bytes and the wrong row stride. This answers, on the same bytes: did the driver accept the compressed upload (GL error), what does the driver's decode look like (GPU readback = the pixels the shader samples), what does a correct BC6H/BC7 CPU decode look like, and what does an ASTC 4x4 CPU decode look like (the rival hypothesis for 16-byte 4x4 blocks). Files land in the game folder; cap 4 textures, level 0, face 0. SWR_BPTC_GEO4=1 restores the old geometry */
+        static int bdiag_said; u32 berr=glGetError();
+        if(bdiag_said<12){ bdiag_said++; LOG("gpu: bptc-diag %ux%u levels=%u at %llx layer %u L%u ifmt %x: driver compressed upload %s (err 0x%x)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,layer,l,f->ifmt,berr? "REPORTED AN ERROR":"accepted",(unsigned)berr); }
+        static int bdiag_n;
+        if(layer==0 && l==0 && bdiag_n<4 && lw>1){ bdiag_n++;
+          u32 kind= (f->ifmt==0x8E8C || f->ifmt==0x8E8D)? 7 : 8;   /* BC7 family / BC6H family */
+          u32 lsz0=(u32)(rowb*th); double cr=0,cg=0,cbl=0,ar=0,ag=0,ab=0,gr=0,gg=0,gb=0; u64 cn=0,an=0,gn=0, neg=0, bad=0; float mn=1e30f, mx=-1e30f;
+          u32* oc=(u32*)calloc((size_t)lw*lh,4); u8* oa=(u8*)calloc((size_t)lw*lh,4); float* og=(float*)calloc((size_t)lw*lh,16); u8* g2=NULL; FILE* fo; char pth[128];
+          if(oc && swr_bc_decode(kind,lin,lw,lh,oc)){ for(u32 k=0;k<lw*lh;k++){ cr+=(oc[k]&0xFF); cg+=(oc[k]>>8)&0xFF; cbl+=(oc[k]>>16)&0xFF; } cn=lw*lh;
+            snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_bptc.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
+            if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); for(u32 k=0;k<lw*lh;k++){ u8 px[3]; px[0]=oc[k]&0xFF; px[1]=(oc[k]>>8)&0xFF; px[2]=(oc[k]>>16)&0xFF; fwrite(px,1,3,fo); } fclose(fo); } }
+          g2=(u8*)malloc((size_t)lsz0*2); if(g2 && oa){ gmem_read(t->gva+off,g2,(size_t)lsz0*2); astc_decode_image(g2,lw,lh,4,4,oa);
+            for(u32 k=0;k<lw*lh;k++){ ar+=oa[k*4]; ag+=oa[k*4+1]; ab+=oa[k*4+2]; } an=lw*lh;
+            snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_astc.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
+            if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); fwrite(oa,3,(size_t)lw*lh,fo); fclose(fo); } }
+          { GLenum rtf= t->target==GL_TEXTURE_CUBE_MAP? (GLenum)GL_TEXTURE_CUBE_MAP_POSITIVE_X : t->target;   /* no rebind: image functions take the face/target enum and act on the texture the upload loop already bound */
+            if(og){ glGetTexImage(rtf,0,GL_RGBA,GL_FLOAT,og); mb_reset();
+              int hdr= f->ifmt==0x8E8E || f->ifmt==0x8E8F;
+              snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_gpu.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
+              if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh);
+                for(u32 y=0;y<lh;y++) for(u32 x=0;x<lw;x++){ u8 px[3];
+                  for(int c=0;c<3;c++){ float v=og[((size_t)y*lw+x)*4+c];
+                    if(v!=v || v>1e30f || v<-1e30f){ bad++; v=0; }
+                    else { if(v<mn) mn=v; if(v>mx) mx=v; }
+                    if(hdr) v=v/(1.f+v); if(v<0){ neg++; v=0; } if(v>1) v=1;
+                    px[c]=(u8)(v*255.f+0.5f); if(c==0) gr+=v; else if(c==1) gg+=v; else gb+=v; }
+                  fwrite(px,1,3,fo); }
+                fclose(fo); }
+              gn=(u64)lw*lh; } }
+          LOG("gpu: bptc-diag %ux%u at %llx L0 ifmt %x: cpu-as-BC%d mean %.1f %.1f %.1f (%llu px) | cpu-as-ASTC4x4 mean %.1f %.1f %.1f | gpu readback mean %.3f %.3f %.3f min %.4g max %.4g, %llu negative, %llu invalid -> bptcdiag_%llx_l0_bptc/astc/gpu.ppm\n",
+              t->w,t->h,(unsigned long long)t->gva,f->ifmt,kind==7? 7 : 6, cn? cr/cn : 0,cn? cg/cn : 0,cn? cbl/cn : 0,(unsigned long long)cn,
+              an? ar/an : 0,an? ag/an : 0,an? ab/an : 0, gn? gr/gn : 0,gn? gg/gn : 0,gn? gb/gn : 0,(double)mn,(double)mx,(unsigned long long)neg,(unsigned long long)bad,(unsigned long long)t->gva);
+          free(oc); free(oa); free(og); free(g2); }
+      }
       if(bps>=0){ glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0); bp_done(bps); }
       upload_driver_ns+=plat_ns()-upload_stage;
       upload_release(&upload_decoded,dec); lin_rel(lin,bps); if(!direct) upload_release(&upload_source,src);
@@ -678,7 +714,7 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
       f.astc=1; f.ifmt= f.ifmt>=0x93D0 ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
       static int msaid; if(msaid<12){ msaid++; LOG("gpu: small multi-level ASTC %ux%u levels=%u at %llx: decoded by the runtime, not the driver's compressed upload (SWR_ASTC_HW_ATMO=1 keeps the driver path)\n", w,h,levels,(unsigned long long)gva); } } }
   Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt;
-  t->atmo= (f.astc || (f.compressed && f.ifmt>=0x93B0 && f.ifmt<=0x93DD)) && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;   /* build 10: the atmosphere/grade family, flagged for every decode mode */
+  t->atmo= (f.astc || (f.compressed && ((f.ifmt>=0x93B0 && f.ifmt<=0x93DD) || (f.ifmt>=0x8E8C && f.ifmt<=0x8E8F)))) && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;   /* build 10: the atmosphere/grade family, flagged for every decode mode; build 12: the BPTC family joins, so the atmosphere cube itself gets the 4-frame refresh gate and ATMO-FAMILY tagging */
   creation_stage=plat_ns();
   glGenTextures(1,&t->id); glBindTexture(target,t->id);
   tex_creation_names_ns+=plat_ns()-creation_stage; creation_stage=plat_ns();
@@ -2856,7 +2892,7 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
        answered or excluded at the exact draws that paint it. Cap 20 frames. */
     if(stage==4 && t && (t->target==GL_TEXTURE_CUBE_MAP || (t->view && t->view_target==GL_TEXTURE_CUBE_MAP))){
       static int cbd_fr=-1, cbd_n;
-      if(cbd_fr!=g_frame && cbd_n<20){ cbd_fr=g_frame; cbd_n++;
+      if(cbd_fr!=g_frame && (cbd_fr<0 || (int)(g_frame-cbd_fr)>=20) && cbd_n<240){ cbd_fr=g_frame; cbd_n++;   /* build 12: spread the probe over the session (build 11 spent all 20 frames on the area-load moment, so the scan/save draws that paint the veil were never sampled) */
         static float v4[24], v3[12], v1[4];
         memset(v4,0,sizeof v4); memset(v3,0,sizeof v3); memset(v1,0,sizeof v1);
         u64 a4=g_cb.cb[4][4], a3=g_cb.cb[4][3], a1=g_cb.cb[4][1];
