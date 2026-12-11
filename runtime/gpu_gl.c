@@ -722,9 +722,19 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
      colors). This rides the existing f->dec machinery exactly like the GLES non-native-BC fallback. The
      8-bit RGBA8 clamp on BC6H HDR output is a known trade (values >1.0 clip); if the sky reads too dim or
      flat, the next step is GL_RGBA16F float storage + a float upload. SWR_BPTC_HW=1 keeps the driver path. */
+  /* build 15: build 14's rewrite was scoped too wide and broke the whole scene. The Dec 11 11:21 session log
+     shows it caught the 640x320x736 volumetric-fog volume (guest 0x11, 75 MB compressed): 5.4 SECONDS of
+     single-threaded BC6H decode on the GPU thread inside one texture upload, 602 MB of decoded RGBA8 in VRAM,
+     and the fog's HDR float data clamped to 8-bit - volumetric fog touches every pixel of an area, so that
+     alone makes all rendering look broken. It also caught 620x620x4 (guest 0x10 -> 0x8E8E BC6H SIGNED float),
+     which decode_bc6 decodes as UNSIGNED (the public API has no signed pass-through) = a garbage LUT volume.
+     The scope is now 2D and CUBE_MAP only, and only the proven ifmts (0x8E8C/8D BC7, 0x8E8F BC6H-unsigned):
+     the 2D/cube BPTC textures the driver rejects (err 0x501) and the CPU decode is proven on (the atmosphere
+     cube, the 256x256 LUT). 3D textures, arrays and signed float ride the driver path exactly as before. */
   { static int bptc_hw=-1; if(bptc_hw<0) bptc_hw=getenv("SWR_BPTC_HW")!=NULL;
-    if(!bptc_hw && f.compressed && !f.astc && !f.dec && f.ifmt>=0x8E8C && f.ifmt<=0x8E8F){
-      f.dec= (u8)((f.ifmt==0x8E8C || f.ifmt==0x8E8D)? 7 : 8);   /* BC7 / BC6H */
+    if(!bptc_hw && f.compressed && !f.astc && !f.dec && (f.ifmt==0x8E8C || f.ifmt==0x8E8D || f.ifmt==0x8E8F)
+       && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP)){   /* build 15: scoped, see the note above */
+      f.dec= (u8)((f.ifmt==0x8E8C || f.ifmt==0x8E8D)? 7 : 8);   /* BC7 / BC6H unsigned; 0x8E8E signed float is out of scope: decode_bc6 has no signed pass-through */
       f.ifmt= f.ifmt==0x8E8D ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
       f.fmt=GL_RGBA; f.type=GL_UNSIGNED_BYTE;
       static int bsaid; if(bsaid<12){ bsaid++; LOG("gpu: BPTC-family %ux%u levels=%u at %llx: decoded by the runtime's BCn decoder (kind %d), not the driver's compressed upload (SWR_BPTC_HW=1 keeps the driver path; the driver rejected it: err 0x501)\n", w,h,levels,(unsigned long long)gva,f.dec); } } }
