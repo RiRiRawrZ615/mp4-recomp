@@ -3530,6 +3530,39 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
     for(int k=0;k<ia_n;k++) if(!((ia_done>>k)&1)){ if(!ia_dummy){ static const u32 z[16]; glGenBuffers(1,&ia_dummy); glBindBuffer(GL_SHADER_STORAGE_BUFFER,ia_dummy); glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof z,z,GL_STATIC_DRAW); }
       ia_p[k*4]=ia_p[k*4+1]=ia_p[k*4+2]=0; ia_p[k*4+3]=1; glBindBufferBase(GL_SHADER_STORAGE_BUFFER,(GLuint)(g_ia_bind+k),ia_dummy); }
     if(vs->ia_sp!=vpp || vs->ia_n!=ia_n || memcmp(vs->ia_last,ia_p,(size_t)ia_n*16)){ memcpy(vs->ia_last,ia_p,(size_t)ia_n*16); vs->ia_n=ia_n; vs->ia_sp=vpp; glq_prog_uniform_iap(vpp,ia_n,ia_p); } }
+  /* build 19: the veil stopgap moved to the consumption side. Build 18's copy-time gate never fired: the frozen
+     snapshot is not filled by a whole-copy blit through r3d_blit_gl (a full session of veiled frames logged zero
+     stopgap lines, and the veiled frame's trace shows the composite sampling the freeze RT with no whole copy
+     anywhere in the frame - the fill rides a path neither the trace nor the blit gate can see). The composite
+     draw itself has a signature the bloom downsamples that share its shader cannot fake: full-res color target,
+     blend SRC_ALPHA/ONE_MINUS_SRC_ALPHA, and slot 0 resolving to an RT of exactly the target's dimensions. The
+     shader source (captures/traces/sh_0ac4985fbc19f264_fs.glsl) is a bare gain stage and its gains are 1 on the
+     veil frame, so the lift is the freeze RT's encoded bytes being sampled as linear and re-encoded on write;
+     this halves src inside the blend equation instead: dst = src*fac + dst*(1-srcA), landing the veiled frame
+     near half brightness in display bytes while alpha and every other draw stay untouched. SWR_VEIL_DIM=0
+     disables, =<factor> overrides. Restored right after the draw so the next draw sees the game's own state. */
+  static u32 g_vsrc, g_vdst, g_vsa, g_vda; static float g_vbc[4]; static int g_vdim_pend;
+  {
+    static int vdim=-1, vsaid; float vf;
+    if(vdim<0){ const char* e=getenv("SWR_VEIL_DIM"); vf= e? (float)atof(e) : 0.5f; vdim= (vf>0.f && vf<1.f)? 1 : 0; }
+    Tex* vt=g_rt[0];
+    if(vdim && !g_vdim_pend && vt && !vt->f.depth && vt->target==GL_TEXTURE_2D && vt->w>=1200 && vt->h>=600 && fs && fs->si.ntex>0 && (r[0x4D8]&1)){
+      u32 bsrc, bdst, bsrca, bdsta;
+      if(r[0x4B9]){ const u32* b=&r[0x780]; bsrc=b[2]; bdst=b[3]; bsrca=b[5]? b[5] : b[2]; bdsta=b[6]? b[6] : b[3]; }
+      else { bsrc=r[0x4D1]; bdst=r[0x4D2]; bsrca=r[0x4D4]; bdsta=r[0x4D6]; }
+      if(blend_factor(bsrc)==GL_SRC_ALPHA && blend_factor(bdst)==GL_ONE_MINUS_SRC_ALPHA){
+        u32 tcb=r[0x982]; u64 tic_base=((u64)r[0x55D]<<32)|r[0x55E];
+        u32 handle=sh_tex_handle(4,tcb,&fs->si.tex[0]);
+        u32 tic[8]; gmem_read(tic_base+(handle&0xFFFFF)*32ull,tic,32);
+        Tex* s0=tex_from_tic(tic);
+        if(s0 && s0->is_rt && !s0->f.depth && s0->target==GL_TEXTURE_2D && s0->w==vt->w && s0->h==vt->h){
+          g_vsrc=bsrc; g_vdst=bdst; g_vsa=bsrca; g_vda=bdsta; memcpy(g_vbc,&r[0x4C7],16);
+          glBlendColor(vf,vf,vf,1.f);
+          glBlendFuncSeparatei(0,GL_CONSTANT_COLOR,blend_factor(bdst),blend_factor(bsrc),blend_factor(bsrca),blend_factor(bdsta));
+          g_vdim_pend=1;
+          if(vsaid<4){ vsaid++; LOG("gpu: veil stopgap(dim): composite draw into %llx dimmed src by x%g at frame %u (SWR_VEIL_DIM=0 disables)\n",(unsigned long long)vt->gva,(double)vf,g_frame); }
+        } } }
+  }
   g_tm[TM_BUF]+=plat_ns()-tb0_; tb0_=plat_ns();
   GLenum mode=topo(topology);
   if(topology==7 || topology==8 || topology==9){ mode=GL_TRIANGLE_FAN; if(topology==7) mode=GL_TRIANGLES; if(topology==8) mode=GL_TRIANGLE_STRIP; }   /* quad strip = tri strip */
@@ -3560,6 +3593,9 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
       if(cap) dlg_capture_end(); }
   }
   g_tm[TM_DRAW]+=plat_ns()-tb0_;
+  if(g_vdim_pend){ g_vdim_pend=0;   /* hand the game's own blend state back before the next draw reads it */
+    glBlendFuncSeparatei(0,blend_factor(g_vsrc),blend_factor(g_vdst),blend_factor(g_vsa),blend_factor(g_vda));
+    glBlendColor(g_vbc[0],g_vbc[1],g_vbc[2],g_vbc[3]); }
   tr_draw(ch,vs,fs,code+r[0x801+1*0x10],(r[0x800+5*0x10]&1)? code+r[0x801+5*0x10] : 0,indexed,topology,count,instances);
 }
 
