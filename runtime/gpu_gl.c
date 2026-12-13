@@ -264,7 +264,7 @@ static GlFmt rt_format(u32 f){
 typedef struct Tex {
   u64 gva; u32 w, h, d, levels, target; u32 fkey; GlFmt f;
   u32 bl, bh, bd, pitch; u64 size;
-  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes; u8 atmo;
+  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes; u8 atmo; u32 prov_stable; u8 prov;
   GLuint pre; u32 pre_wgen, pre_w, pre_h; int pre_lv;   /* box-averaged copy for downsampling reads at a high resolution scale */
   struct Tex* next;
   u32 lsig[16];   /* layered_from_rts: each level's source signature at its last copy */
@@ -663,6 +663,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
 }
 static u32 g_tex_bud_frame; static i64 g_tex_bud; static u64 st_tex_chk;
 static u32 g_dyn_bud_frame; static i64 g_dyn_bud;   /* dynamic-content refresh: own budget, so one streamed volume cannot starve it */
+static u32 g_prov_bud_frame; static i64 g_prov_bud;   /* build 21: provisional-texture settling gets its own budget too, so a load burst cannot starve it and it cannot starve the generic path */
 
 static u64 fast_hash(const u8* p, u64 size, int sampled){
   const u64* q=(const u64*)p; u64 n=size/8, step= (sampled && n>8192)? 16 : 1;   /* sample one word per 128 bytes */
@@ -762,6 +763,7 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
       static int bsaid; if(bsaid<12){ bsaid++; LOG("gpu: BPTC-family %ux%u levels=%u at %llx: decoded by the runtime's BCn decoder (kind %d), not the driver's compressed upload (SWR_BPTC_CPU=1 opt-in; build 17: with the 4x4 geometry reverted the driver path is expected to accept these again - if it still logs 0x501 for them, the build 12 geometry was not the whole story)\n", w,h,levels,(unsigned long long)gva,f.dec); } } }
   Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt;
   t->atmo= (f.astc || (f.compressed && ((f.ifmt>=0x93B0 && f.ifmt<=0x93DD) || (f.ifmt>=0x8E8C && f.ifmt<=0x8E8F)))) && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;   /* build 10: the atmosphere/grade family, flagged for every decode mode; build 12: the BPTC family joins, so the atmosphere cube itself gets the 4-frame refresh gate and ATMO-FAMILY tagging */
+  t->prov= (f.astc || f.compressed) && !is_rt && !t->atmo && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP);   /* build 21: provisional - the guest CPU fills compressed textures after the port uploads them and nothing marks the write, so these are re-checked on their own budget until their bytes settle (see the provisional refresh block) */
   creation_stage=plat_ns();
   glGenTextures(1,&t->id); glBindTexture(target,t->id);
   tex_creation_names_ns+=plat_ns()-creation_stage; creation_stage=plat_ns();
@@ -881,6 +883,7 @@ static Tex* vol_from_slices(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, GlFmt f, u32
 static int getenv_cached_nomip(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_RT_MIPS")!=NULL; return v; }
 static int getenv_cached_coherence(void){ static int v=-1; if(v<0) v=getenv("SWR_TEXTURE_COHERENCE_TEST")!=NULL; return v; }
 static int getenv_cached_dynrefresh(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_DYN_REFRESH")!=NULL; return v; }
+static int getenv_cached_prov(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_PROVISIONAL")!=NULL; return v; }
 static int getenv_cached_depthregs(void){ static int v=-1; if(v<0) v=getenv("SWR_DEPTH_REGS")!=NULL; return v; }
 
 /* the render target holding face/layer y of a level: its own RT, or layer y of the level's RT drawn with all layers
@@ -1220,6 +1223,18 @@ static Tex* tex_from_tic_(u32* tic){
           u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
           if(hh!=t->hash){ t->hash=hh; t->dyn_refreshes++; tex_upload(t); t->stable=0;   /* build 11: count the refresh BEFORE the re-upload, so the family ppm dumps written during it carry the new generation (_r1_) beside the creation-time ones (_r0_) instead of overwriting them */
             static int rsaid; if(rsaid<12){ rsaid++; LOG("gpu: %sdynamic texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->atmo? "ATMO-FAMILY ":"",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } } }
+        return t; }
+      /* Build 21 provisional settling: a compressed texture whose guest bytes were not final at upload (the CPU fills shared NVN memory after the port uploads it, no DMA mark) is re-checked with a full hash every 4 frames on its own budget until the bytes come back identical twice, then it graduates to the normal backoff below. This is the black-Samus case: the generic path backs off to sampled hashes exactly during the load burst. SWR_NO_PROVISIONAL=1: off */
+      if(t->frame_checked!=g_frame && t->prov && !t->slh && t->size>0 && t->size<=(8u<<20) && (i32)(g_frame-t->next_check)>=0 && !getenv_cached_prov()){
+        static int prov_said; if(!prov_said){ prov_said=1; LOG("gpu: provisional compressed-texture settling active (SWR_NO_PROVISIONAL=1 disables)\n"); }
+        if(g_prov_bud_frame!=g_frame){ g_prov_bud_frame=g_frame; g_prov_bud=32u<<20; }
+        t->frame_checked=g_frame; t->next_check=g_frame+4;
+        if(g_prov_bud>=(i64)t->size){ g_prov_bud-=(i64)t->size; st_tex_chk+=t->size;
+          u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
+          if(hh!=t->hash){ t->hash=hh; t->prov_stable=0; t->dyn_refreshes++; tex_upload(t); t->stable=0;
+            static int prov_said2; if(prov_said2<12){ prov_said2++; LOG("gpu: provisional texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } }
+          else if(++t->prov_stable>=2){ t->prov=0;
+            static int prov_said3; if(prov_said3<12){ prov_said3++; LOG("gpu: provisional texture %ux%u at %llx: bytes settled after %u refresh(es), normal checking resumes\n",t->w,t->h,(unsigned long long)t->gva,t->dyn_refreshes); } } }
         return t; }
       /* change check: frequent at first, backs off while the texture stays the same, capped in MB per frame */
       if(t->frame_checked!=g_frame && (i32)(g_frame-t->next_check)>=0){
