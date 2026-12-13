@@ -2140,6 +2140,40 @@ void gpu_gl_rt_reload(u64 gva){
   glBindTexture(GL_TEXTURE_2D,tmp? tmp : t->id); glPixelStorei(GL_UNPACK_ALIGNMENT,1); glPixelStorei(GL_UNPACK_ROW_LENGTH,0); glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,lin);
   if(tmp){ rt_scaled_put(t,tmp); glDeleteTextures(1,&tmp); }
   free(lin); t->hash=rt_sig(gva); t->wgen++; trace_note("  (memory -> rt %llx)\n",(unsigned long long)gva); }
+/* build 18 stopgap, authorized by RiRi 2026-12-13 ("if you cant properly kill the effect just force it back to
+   half brightness immediately"): the scan-complete/save-prompt white veil is the frozen-scene snapshot composited
+   too bright. The snapshot is a whole full-res RT->RT copy made at scan/save time (the veiled frame's composite
+   samples it at draw #2 and outputs mean 209 from input mean 105; a normal frame contains no such copy at all:
+   its trace has zero whole RT copies, and the veiled frame's only per-frame blits are partial-region UI copies).
+   The exact color-space contract that breaks it is not pinned yet (double-sRGB-encode is the leading hypothesis,
+   105->209 matches it arithmetically, but the freeze RT's storage format vs the composite's sample decode is
+   unproven), so this halves the snapshot's stored bytes ONCE, at the copy, in storage space: monotonic in every
+   color space downstream, so the composite lands near half brightness instead of white. Whole-copy gate keeps the
+   UI's partial region copies and any DRS resample out; logged and capped so the next trigger audits what it hit.
+   SWR_VEIL_DIM=0 disables, =<factor 0..1> overrides. */
+static void state_dirty(void);
+static int veil_stopgap(Tex* st, Tex* dt, int dx, int dy, int dw, int dh, double sx, double sy, double sdx, double sdy){
+  static float fac=-1; static int said;
+  if(fac<0){ const char* e=getenv("SWR_VEIL_DIM"); fac= e? (float)atof(e) : 0.5f; }
+  if(fac<=0.f || fac>=1.f) return 0;
+  if(dx||dy||dw!=(int)st->w||dh!=(int)st->h||sx||sy||sdx<st->w||sdy<st->h) return 0;   /* whole copy only */
+  if(st->f.depth||dt->f.depth||st->target!=GL_TEXTURE_2D||dt->target!=GL_TEXTURE_2D) return 0;
+  if(st->w<1200||st->h<600||dt->w<1200||dt->h<600) return 0;
+  u32 sw=SC(st->w), sh=SC(st->h);
+  u8* px=malloc((size_t)sw*sh*4); if(!px) return 0;
+  glBindFramebuffer(GL_READ_FRAMEBUFFER,g_rfbo);
+  glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,dt->id,0);
+  glReadBuffer(GL_COLOR_ATTACHMENT0); glPixelStorei(GL_PACK_ALIGNMENT,1);
+  glReadPixels(0,0,(GLint)sw,(GLint)sh,GL_RGBA,GL_UNSIGNED_BYTE,px);
+  u32 rerr=glGetError();
+  for(u64 k=0;k<(u64)sw*sh*4;k++) px[k]=(u8)((float)px[k]*fac+0.5f);
+  glBindTexture(GL_TEXTURE_2D,dt->id); glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+  glTexSubImage2D(GL_TEXTURE_2D,0,0,0,(GLint)sw,(GLint)sh,GL_RGBA,GL_UNSIGNED_BYTE,px);
+  glBindFramebuffer(GL_FRAMEBUFFER,g_fbo); state_dirty(); mb_reset();
+  if(!rerr && said<4){ said++; LOG("gpu: veil stopgap: dimmed a whole full-res RT copy into %llx at frame %u by x%g (SWR_VEIL_DIM: 0 disables)\n",(unsigned long long)dt->gva,g_frame,(double)fac); }
+  free(px);
+  return 0; }
+
 /* 2D blit from an RT, done on the GPU */
 static void state_dirty(void);
 
@@ -2162,6 +2196,7 @@ int r3d_blit_gl(Surf2Dg* s, Surf2Dg* d, int dx, int dy, int dw, int dh, double s
   glDisable(GL_SCISSOR_TEST); glDisable(GL_FRAMEBUFFER_SRGB); glColorMaski(0,1,1,1,1);
   float S=g_scale; int scaled= sdx!=1.0 || sdy!=1.0 || S!=1.0f;
   glBlitFramebuffer((GLint)(sx*S),(GLint)(sy*S),(GLint)((sx+sdx*dw)*S),(GLint)((sy+sdy*dh)*S),(GLint)(dx*S),(GLint)(dy*S),(GLint)((dx+dw)*S),(GLint)((dy+dh)*S),GL_COLOR_BUFFER_BIT,(scaled && !st->f.is_int)? GL_LINEAR : GL_NEAREST);
+  veil_stopgap(st,dt,dx,dy,dw,dh,sx,sy,sdx,sdy);
   glBindFramebuffer(GL_FRAMEBUFFER,g_fbo); dt->last_used=g_frame; dt->wgen++; dt->wtick=++g_wtick;
   return 1; }
 
