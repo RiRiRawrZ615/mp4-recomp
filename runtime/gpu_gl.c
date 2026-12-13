@@ -3558,7 +3558,7 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
         if(s0 && s0->is_rt && !s0->f.depth && s0->target==GL_TEXTURE_2D && s0->w==vt->w && s0->h==vt->h){
           g_vsrc=bsrc; g_vdst=bdst; g_vsa=bsrca; g_vda=bdsta; memcpy(g_vbc,&r[0x4C7],16);
           glBlendColor(vf,vf,vf,1.f);
-          glBlendFuncSeparatei(0,GL_CONSTANT_COLOR,blend_factor(bdst),blend_factor(bsrc),blend_factor(bsrca),blend_factor(bdsta));
+          glBlendFuncSeparatei(0,GL_CONSTANT_COLOR,blend_factor(bdst),blend_factor(bsrca),blend_factor(bdsta));
           g_vdim_pend=1;
           if(vsaid<4){ vsaid++; LOG("gpu: veil stopgap(dim): composite draw into %llx dimmed src by x%g at frame %u (SWR_VEIL_DIM=0 disables)\n",(unsigned long long)vt->gva,(double)vf,g_frame); }
         } } }
