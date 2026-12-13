@@ -3543,10 +3543,17 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
      disables, =<factor> overrides. Restored right after the draw so the next draw sees the game's own state. */
   static u32 g_vsrc, g_vdst, g_vsa, g_vda; static float g_vbc[4]; static int g_vdim_pend;
   {
-    static int vdim=-1, vsaid; float vf;
+    static int vdim=-1, vsaid; static float vf=0.5f;   /* build 19.2: vf was a per-call local, so every call after
+       the first multiplied src by uninitialized stack (the log caught x3.08e-41, a denormal) - black frames plus
+       flicker. Static now, initialized once. Also: the gate now requires the exact composite shader hash (a menu/
+       overlay pass was matching the old signature during normal play at 16s) and a leaked override from an early-
+       return draw path is restored at hook entry instead of poisoning every later draw. */
     if(vdim<0){ const char* e=getenv("SWR_VEIL_DIM"); vf= e? (float)atof(e) : 0.5f; vdim= (vf>0.f && vf<1.f)? 1 : 0; }
+    if(g_vdim_pend){ g_vdim_pend=0;
+      glBlendFuncSeparatei(0,blend_factor(g_vsrc),blend_factor(g_vdst),blend_factor(g_vsa),blend_factor(g_vda));
+      glBlendColor(g_vbc[0],g_vbc[1],g_vbc[2],g_vbc[3]); }
     Tex* vt=g_rt[0];
-    if(vdim && !g_vdim_pend && vt && !vt->f.depth && vt->target==GL_TEXTURE_2D && vt->w>=1200 && vt->h>=600 && fs && fs->si.ntex>0 && (r[0x4D8]&1)){
+    if(vdim && vt && !vt->f.depth && vt->target==GL_TEXTURE_2D && vt->w>=1200 && vt->h>=600 && fs && fs->hash==0x0ac4985fbc19f264ull && fs->si.ntex>0 && (r[0x4D8]&1)){
       u32 bsrc, bdst, bsrca, bdsta;
       if(r[0x4B9]){ const u32* b=&r[0x780]; bsrc=b[2]; bdst=b[3]; bsrca=b[5]? b[5] : b[2]; bdsta=b[6]? b[6] : b[3]; }
       else { bsrc=r[0x4D1]; bdst=r[0x4D2]; bsrca=r[0x4D4]; bdsta=r[0x4D6]; }
