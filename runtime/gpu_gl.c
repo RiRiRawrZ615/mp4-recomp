@@ -738,14 +738,28 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
      which decode_bc6 decodes as UNSIGNED (the public API has no signed pass-through) = a garbage LUT volume.
      The scope is now 2D and CUBE_MAP only, and only the proven ifmts (0x8E8C/8D BC7, 0x8E8F BC6H-unsigned):
      the 2D/cube BPTC textures the driver rejects (err 0x501) and the CPU decode is proven on (the atmosphere
-     cube, the 256x256 LUT). 3D textures, arrays and signed float ride the driver path exactly as before. */
-  { static int bptc_hw=-1; if(bptc_hw<0) bptc_hw=getenv("SWR_BPTC_HW")!=NULL;
-    if(!bptc_hw && f.compressed && !f.astc && !f.dec && (f.ifmt==0x8E8C || f.ifmt==0x8E8D || f.ifmt==0x8E8F)
-       && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP)){   /* build 15: scoped, see the note above */
+     cube, the 256x256 LUT). 3D textures, arrays and signed float ride the driver path exactly as before.
+     SUPERSEDED by build 16 below: even this scoped rewrite corrupted the arm/visor textures (A/B vs the driver
+     path, Dec 12), so the rewrite is opt-in now. */
+  /* build 16 (veil hunt): the CPU decode is now OPT-IN (SWR_BPTC_CPU=1); the driver's compressed path is the default.
+     The A/B that settled it, Dec 12, same scripted replay (veil_test.csv, the recorded Dec 11 trace) on nvidia:
+     run A = build 15.1 default (CPU decode of 2D/cube 0x8E8C-F), run B = SWR_BPTC_HW=1 (driver path). B renders
+     clean: the arm/visor textures in the scan view show real pixels; A shows rainbow static on exactly those
+     textures. The bptc-diag means ("plausible") never caught it: the CPU decode's damage is block-level,
+     top rows sane and the rest noise (see the archived bptcdiag_*_bptc.ppm: 5bb2fb000 is white over the top
+     quarter and static below, 5c758e200 the same split) - the decode walks past the level's real data. And the
+     0x501 the whole rewrite was justified by reproduces identically on the driver path (run B's diag) WITHOUT
+     corrupting what renders: on this driver it is cosmetic, not fatal. So builds 14-15 chased a red herring and
+     the rewrite itself was the corruption RiRi photographed at 11:21 on Dec 11. The geometry fix (build 12),
+     the diag and the atmo refresh all stay; only the decode default flips. SWR_BPTC_CPU=1 re-arms the rewrite
+     for whoever wants it. */
+  { static int bptc_cpu=-1; if(bptc_cpu<0) bptc_cpu=getenv("SWR_BPTC_CPU")!=NULL;
+    if(bptc_cpu && f.compressed && !f.astc && !f.dec && (f.ifmt==0x8E8C || f.ifmt==0x8E8D || f.ifmt==0x8E8F)
+       && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP)){
       f.dec= (u8)((f.ifmt==0x8E8C || f.ifmt==0x8E8D)? 7 : 8);   /* BC7 / BC6H unsigned; 0x8E8E signed float is out of scope: decode_bc6 has no signed pass-through */
       f.ifmt= f.ifmt==0x8E8D ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
       f.fmt=GL_RGBA; f.type=GL_UNSIGNED_BYTE;
-      static int bsaid; if(bsaid<12){ bsaid++; LOG("gpu: BPTC-family %ux%u levels=%u at %llx: decoded by the runtime's BCn decoder (kind %d), not the driver's compressed upload (SWR_BPTC_HW=1 keeps the driver path; the driver rejected it: err 0x501)\n", w,h,levels,(unsigned long long)gva,f.dec); } } }
+      static int bsaid; if(bsaid<12){ bsaid++; LOG("gpu: BPTC-family %ux%u levels=%u at %llx: decoded by the runtime's BCn decoder (kind %d), not the driver's compressed upload (SWR_BPTC_CPU=1 opt-in; build 16: the driver path is the default and renders clean, see the build 16 note)\n", w,h,levels,(unsigned long long)gva,f.dec); } } }
   Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt;
   t->atmo= (f.astc || (f.compressed && ((f.ifmt>=0x93B0 && f.ifmt<=0x93DD) || (f.ifmt>=0x8E8C && f.ifmt<=0x8E8F)))) && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;   /* build 10: the atmosphere/grade family, flagged for every decode mode; build 12: the BPTC family joins, so the atmosphere cube itself gets the 4-frame refresh gate and ATMO-FAMILY tagging */
   creation_stage=plat_ns();
