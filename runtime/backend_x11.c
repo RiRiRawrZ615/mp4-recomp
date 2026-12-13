@@ -84,7 +84,12 @@ static void pad_poll(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
   sdl.Update();
   if(g_pad_gc && !sdl.Attached(g_pad_gc)){ sdl.Close(g_pad_gc); g_pad_gc=NULL; LOG("controllers: disconnected\n"); }
   if(!g_pad_gc){ u64 now=plat_ns(); if(now-g_pad_scan<1000000000ull) return; g_pad_scan=now;
-    for(int i=0;i<sdl.NumJoysticks() && !g_pad_gc;i++) if(sdl.IsGameController(i)) g_pad_gc=sdl.Open(i);
+    /* build 17: honour [Input] controller_index here too - it was win32-only, so on Linux the first pad SDL
+       ever enumerated (often a pad left plugged in) always won and the ini key did nothing: RiRi's Moonlight
+       session kept getting the plugged-in DS4 instead of Sunshine's virtual Xbox pad. 1-based count of game
+       controllers in enumeration order, 0 = the first (old behaviour) */
+    { extern int g_opt_ctrl_index; int k=0;
+      for(int i=0;i<sdl.NumJoysticks() && !g_pad_gc;i++) if(sdl.IsGameController(i)){ k++; if(g_opt_ctrl_index<=0 || k==g_opt_ctrl_index) g_pad_gc=sdl.Open(i); } }
     if(!g_pad_gc) return;
     LOG("controllers: %s\n",sdl.Name(g_pad_gc)? sdl.Name(g_pad_gc) : "connected"); }
   SDLGC* g=g_pad_gc;

@@ -137,8 +137,8 @@ extern int swr_bc_decode(int kind, const u8* src, u32 w, u32 h, u32* out);
 static GlFmt F(GLenum i, GLenum f, GLenum t, int bpp){ GlFmt r={i,f,t,(u8)bpp,1,1,0,0,0,0,0}; r.is_int=(f==GL_RGBA_INTEGER||f==GL_RG_INTEGER||f==GL_RED_INTEGER); return r; }
 
 static GlFmt FC(GLenum i, int bpp){ GlFmt r={i,0,0,(u8)bpp,4,4,1,0,0,0,0}; return r; }
-static GlFmt FC8(GLenum i, int bpp){ static int geo4=-1; if(geo4<0) geo4=getenv("SWR_BPTC_GEO4")!=NULL;   /* build 12: BPTC blocks are 8x4 pixels, not 4x4. FC's hardcoded 4x4 geometry sized every BPTC level at double its real bytes and copied rows at the wrong stride, so the driver's compressed upload got scrambled data. SWR_BPTC_GEO4=1 restores the old math */
-  if(geo4) return FC(i,bpp); GlFmt r={i,0,0,(u8)bpp,8,4,1,0,0,0,0}; return r; }
+static GlFmt FC8(GLenum i, int bpp){ static int geo8=-1; if(geo8<0) geo8=getenv("SWR_BPTC_GEO8")!=NULL;   /* build 17 REVERTS build 12: BC6H/BC7 (BPTC) blocks are 4x4 pixels at 16 bytes, the geometry FC always had. Build 12's 'BPTC blocks are 8x4' was false and this one line started the entire veil hunt: every level of the family was sized and copied at HALF its real bytes, so the driver rejected every level above 4x4 with 0x501 - and the only levels it 'accepted' were the cube's 4x4/2x2/1x1 tails, where both computations agree on exactly one 16B block, the precise accept/reject pattern the diag logged (L0-L4 rejected, L5-L7 accepted, on every face, in three separate sessions). The CPU decode was fed the same half-sized level (top of the image sane, the rest heap noise past the copy - see the archived bptcdiag_*_bptc.ppm), and 'the driver rejects BPTC uploads' was an artifact of this geometry, never the driver: builds 7-11 had FC's 4x4 and no 0x501 ever. SWR_BPTC_GEO8=1 restores the wrong math for experiments */
+  if(geo8){ GlFmt r={i,0,0,(u8)bpp,8,4,1,0,0,0,0}; return r; } return FC(i,bpp); }
 
 static GlFmt FASTC(int bw, int bh){ GlFmt r={GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,16,(u8)bw,(u8)bh,1,0,0,1,0}; return r; }
 
@@ -759,7 +759,7 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
       f.dec= (u8)((f.ifmt==0x8E8C || f.ifmt==0x8E8D)? 7 : 8);   /* BC7 / BC6H unsigned; 0x8E8E signed float is out of scope: decode_bc6 has no signed pass-through */
       f.ifmt= f.ifmt==0x8E8D ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
       f.fmt=GL_RGBA; f.type=GL_UNSIGNED_BYTE;
-      static int bsaid; if(bsaid<12){ bsaid++; LOG("gpu: BPTC-family %ux%u levels=%u at %llx: decoded by the runtime's BCn decoder (kind %d), not the driver's compressed upload (SWR_BPTC_CPU=1 opt-in; build 16: the driver path is the default and renders clean, see the build 16 note)\n", w,h,levels,(unsigned long long)gva,f.dec); } } }
+      static int bsaid; if(bsaid<12){ bsaid++; LOG("gpu: BPTC-family %ux%u levels=%u at %llx: decoded by the runtime's BCn decoder (kind %d), not the driver's compressed upload (SWR_BPTC_CPU=1 opt-in; build 17: with the 4x4 geometry reverted the driver path is expected to accept these again - if it still logs 0x501 for them, the build 12 geometry was not the whole story)\n", w,h,levels,(unsigned long long)gva,f.dec); } } }
   Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt;
   t->atmo= (f.astc || (f.compressed && ((f.ifmt>=0x93B0 && f.ifmt<=0x93DD) || (f.ifmt>=0x8E8C && f.ifmt<=0x8E8F)))) && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;   /* build 10: the atmosphere/grade family, flagged for every decode mode; build 12: the BPTC family joins, so the atmosphere cube itself gets the 4-frame refresh gate and ATMO-FAMILY tagging */
   creation_stage=plat_ns();
