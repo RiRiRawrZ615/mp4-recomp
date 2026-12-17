@@ -1871,6 +1871,15 @@ static Tex* rt_texture(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth){
    address then use directly (32^3 LUTs) */
 static u64 st_rt_vol, st_waited; int g_draw_layered;
 static int g_lf_light, g_lf_run, g_lf_reveal; static u64 g_lf_wait_ns;   /* load-screen detector (frame_stats) */
+/* 2026-12-17: light-ramp hold. After an area reveal the game ramps its atmosphere lighting cb4 (fog/color/scale,
+   slot 4) up from a low value over ~1-3s (measured +0.334 per 20 frames; two bases, 0.6 and 72, in one session);
+   presenting the first full frame at the ramp's start showed Samus and the ground dark until the lights popped
+   in (RiRi's F8 pair, 2026-12-17 14:33). Arm on the reveal edge; while cb4's first float is still rising, the
+   present hold keeps the last whole picture up (the game keeps its pace, so sound stays together) and the first
+   frame shown is the lit one, the way the reference platform shows her fully rendered from frame one. Constant
+   cb4 between reveals never engages it. SWR_NO_LIGHT_HOLD=1 disables */
+static int g_lr_armed, g_lr_up, g_lr_calm, g_lr_rising, g_lr_nohold=-1; static u64 g_lr_arm_f, g_lr_hold_n; static double g_lr_prev=-1e30;
+static float lr_v0(void){ u64 a=g_cb.cb[4][4]; u32 s=g_cb.cbsize[4][4]; if(!a||s<4) return -1e30f; float v; gmem_read(a,&v,4); return v; }
 static u64 st_lf_waits, st_lf_wait_ns;   /* draws that waited for shaders on light frames, and how long */
 static u64 st_dw_waits, st_dw_ns;   /* draws in play that waited for their shaders instead of being skipped */
 static int getenv_cached_nolw(void){ static int v=-1; if(v<0) v=getenv("SWR_LOAD_WAIT")==NULL; return v; }
@@ -4159,7 +4168,9 @@ static int present_addr(u64 cpu_addr, int w, int h){
        pace, so the picture and the sound stay together. SWR_NO_FRAME_HOLD=1: show them as before */
     static int on=-1; static u64 mark; static int held; static u64 st_held, st_shown; if(on<0) on=!getenv("SWR_NO_FRAME_HOLD");
     u64 sk=st_compiling-mark; mark=st_compiling;
-    if(on && best && sk && held<30 && g_last_present_tex){ held++; st_held++;
+    int lrh= g_lr_armed && g_lr_rising && g_lr_hold_n<240 && !g_lr_nohold;   /* light-ramp hold: lights still ramping, keep the last whole picture up */
+    if(on && best && (sk || lrh) && held<(lrh? 240:30) && g_last_present_tex){ held++; st_held++;
+      if(lrh&&!sk){ static int lr_said; if(!lr_said){ lr_said=1; LOG("shaders: light-ramp hold: the area's lights are still ramping in, the last whole picture stayed up until the first lit frame\n"); } }
       static u64 lt; u64 now=plat_ns(); if(now-lt>10000000000ull){ lt=now; LOG("shaders: %llu frames with draws still building were held back (the last whole picture stayed up)\n",(unsigned long long)st_held); }
       best->last_used=g_frame; return 1; }
     held=0; st_shown++; }
@@ -4640,6 +4651,20 @@ static void frame_stats(void){
     g_lf_run= light? g_lf_run+1 : 0; g_lf_light= g_lf_run>=2;
     g_lf_reveal= g_lf_run>=30;
     g_lf_wait_ns=0;
+    { /* light-ramp arm/disarm + rising flag (see g_lr_* decl) */
+      if(g_lr_nohold<0) g_lr_nohold=getenv("SWR_NO_LIGHT_HOLD")!=NULL;
+      static int wasrev; int rev=g_lf_reveal&&!g_lr_nohold;
+      if(rev&&!wasrev){ g_lr_armed=1; g_lr_arm_f=g_frame; g_lr_up=0; g_lr_calm=0; g_lr_rising=0; g_lr_hold_n=0; g_lr_prev=-1e30;
+        LOG("gpu: light-ramp hold armed at reveal (frame %u, SWR_NO_LIGHT_HOLD=1 disables)\n",(unsigned)g_frame); }
+      wasrev=rev;
+      if(g_lr_armed){ float v=lr_v0();
+        if(v<-1e29f){ g_lr_armed=0; g_lr_rising=0; }
+        else if(g_lr_prev<-1e29){ g_lr_prev=v; }
+        else { if(v>g_lr_prev+1e-5){ g_lr_up++; g_lr_rising=1; g_lr_calm=0; }
+          else { g_lr_calm++; if(g_lr_calm>=2) g_lr_rising=0; }
+          if(v<g_lr_prev-1e-5) g_lr_up=g_lr_up>2? g_lr_up-2:0;
+          g_lr_prev=v; if(g_lr_rising) g_lr_hold_n++;
+          if(g_lr_calm>90||g_frame-g_lr_arm_f>360){ g_lr_armed=0; g_lr_rising=0; LOG("gpu: light-ramp hold disarmed (frame %u)\n",(unsigned)g_frame); } } } }
     static int was; if(g_lf_light!=was){ was=g_lf_light; static int said; if(said<40 && (g_mp_on>0 || !getenv_cached_nolw())){ said++; LOG("shaders: %s (%llu draws last frame)\n",g_lf_light? "light frames (loading or fade): new shaders are built now" : "full frames again: shaders only as needed",(unsigned long long)nd); } } }
   extern volatile unsigned long long g_glq_wait_ns, g_glq_waits; extern unsigned long long g_glq_wait_max; extern const char* g_glq_wait_what; static u64 l_gw, l_gn, l_idle, l_shh, l_sht, l_shr, l_sx, l_sgw;
   u64 now=plat_ns(); if(!g_fr_t0){ g_fr_t0=now; memset(g_tm,0,sizeof g_tm); g_fr_shnew=st_sh_new; l_gw=g_glq_wait_ns; l_gn=g_glq_waits; l_idle=g_idle_ns; return; }
