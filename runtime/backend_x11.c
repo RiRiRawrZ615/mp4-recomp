@@ -399,7 +399,8 @@ static void test_input_apply(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
       if(!f){ WARN("test input: cannot open replay %s\n",path); _exit(2); }
       test_inputs=calloc(cap,sizeof *test_inputs);
       while(fgets(line,sizeof line,f)){ if(line[0]=='#'||line[0]=='\n'||line[0]=='\r') continue; TestInput v={0}; unsigned long long m;
-        if(sscanf(line,"%u,%llx,%d,%d,%d,%d",&v.frame,&m,&v.lx,&v.ly,&v.rx,&v.ry)!=6 || test_n==cap){ fclose(f); WARN("test input: invalid replay row\n"); _exit(2); }
+        if(test_n==cap){ u32 nc=cap*2; TestInput* ni=realloc(test_inputs,(size_t)nc*sizeof *ni); if(!ni){ fclose(f); WARN("test input: replay out of memory\n"); _exit(2); } memset(ni+cap,0,(size_t)cap*sizeof *ni); test_inputs=ni; cap=nc; }   /* grow: full-session recordings pass 8192 rows (the old cap died here with a lying 'invalid replay row') */
+        if(sscanf(line,"%u,%llx,%d,%d,%d,%d",&v.frame,&m,&v.lx,&v.ly,&v.rx,&v.ry)!=6){ fclose(f); WARN("test input: invalid replay row\n"); _exit(2); }
         v.buttons=(u64)m; test_inputs[test_n++]=v; }
       fclose(f); test_replay= test_n>0; LOG("test input: frame replay active, %u states\n",test_n); } }
   u32 frame=(u32)g_frames;

@@ -491,7 +491,8 @@ static void test_input_load(void){
     if(!f){WARN("test input: cannot open replay %s\n",path);ExitProcess(2);}
     test_inputs=calloc(cap,sizeof*test_inputs);if(!test_inputs){fclose(f);ExitProcess(2);}
     while(fgets(line,sizeof line,f)){if(line[0]=='#'||line[0]=='\n')continue;TestInput v={0};unsigned long long mask;
-      if(sscanf(line,"%u,%llx,%d,%d,%d,%d",&v.frame,&mask,&v.lx,&v.ly,&v.rx,&v.ry)!=6||test_n==cap||(test_n&&v.frame<test_inputs[test_n-1].frame)||v.lx< -32768||v.lx>32767||v.ly< -32768||v.ly>32767||v.rx< -32768||v.rx>32767||v.ry< -32768||v.ry>32767){fclose(f);WARN("test input: invalid replay row\n");ExitProcess(2);}
+      if(test_n==cap){u32 nc=cap*2;TestInput* ni=realloc(test_inputs,(size_t)nc*sizeof*test_inputs);if(!ni){fclose(f);WARN("test input: replay out of memory\n");ExitProcess(2);}memset(ni+cap,0,(size_t)cap*sizeof*test_inputs);test_inputs=ni;cap=nc;}   /* grow: full-session recordings pass 8192 rows */
+      if(sscanf(line,"%u,%llx,%d,%d,%d,%d",&v.frame,&mask,&v.lx,&v.ly,&v.rx,&v.ry)!=6||(test_n&&v.frame<test_inputs[test_n-1].frame)||v.lx< -32768||v.lx>32767||v.ly< -32768||v.ly>32767||v.rx< -32768||v.rx>32767||v.ry< -32768||v.ry>32767){fclose(f);WARN("test input: invalid replay row\n");ExitProcess(2);}
       v.buttons=(u64)mask;test_inputs[test_n++]=v;
     }fclose(f);if(!test_n||test_inputs[0].frame!=0){WARN("test input: replay must start at frame 0\n");ExitProcess(2);}
     LOG("test input: frame replay active, %u states\n",test_n);

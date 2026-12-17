@@ -609,7 +609,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       if(f->compressed && !f->astc && !f->dec && f->ifmt>=0x8E8C && f->ifmt<=0x8E8F){   /* build 12: BPTC-family diagnostic. The atmosphere cube (guest format 0x11, ifmt 0x8E8F) is the texture the veil's effect binds, and its family was declared 4x4 blocks while BPTC blocks are 8x4: every level was sized, copied and uploaded at double the bytes and the wrong row stride. This answers, on the same bytes: did the driver accept the compressed upload (GL error), what does the driver's decode look like (GPU readback = the pixels the shader samples), what does a correct BC6H/BC7 CPU decode look like, and what does an ASTC 4x4 CPU decode look like (the rival hypothesis for 16-byte 4x4 blocks). Files land in the game folder; cap 4 textures, level 0, face 0. SWR_BPTC_GEO4=1 restores the old geometry */
         static int bdiag_said; u32 berr=glGetError();
         if(bdiag_said<12){ bdiag_said++; LOG("gpu: bptc-diag %ux%u levels=%u at %llx layer %u L%u ifmt %x: driver compressed upload %s (err 0x%x)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,layer,l,f->ifmt,berr? "REPORTED AN ERROR":"accepted",(unsigned)berr); }
-        static int bdiag_n, bdiag_off=-1, bskip_said; if(bdiag_off<0) bdiag_off=getenv("SWR_BPTC_DIAG")!=NULL;   /* build 15.1: kill switch */
+        static int bdiag_n, bdiag_off=-1, bdiag_pix=-1, bskip_said; if(bdiag_off<0){ bdiag_off=getenv("SWR_BPTC_DIAG")!=NULL; bdiag_pix=getenv("SWR_BPTC_PIXDIAG")!=NULL; }   /* build 15.1: kill switch. 2026-12-17: the pixel stage is now OPT-IN (SWR_BPTC_PIXDIAG=1): it cost two full CPU decodes + gmem reads + a GPU readback inline in the upload path on the first four BPTC textures of every session, and it has proven the geometry correct (Dec 17 logs: cpu-as-BC7 mean == gpu readback to the decimal, 5bb2fb000/64aa00000/64b960000) */
         if(layer==0 && l==0 && bdiag_n<4 && lw>1){
           /* build 15.1: the Dec 11 11:57 scripted run died with glibc 'corrupted size vs. prev_size' right in this
              stage, on 620x620 - the first NON-multiple-of-8 and first non-power-of-two width the pixel stage ever
@@ -617,7 +617,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
              the exactly-sized decode buffers on an odd/partial block row. So: skip the pixel stage for dims that
              are not clean multiples (lw%8, lh%4), pad every buffer 64 KB so any edge write lands in padding, and
              query the GL error right after the readback so an incomplete texture's zeros are never read as content. */
-          if(bdiag_off || (lw%8) || (lh%4)){ if(bskip_said<8){ bskip_said++; LOG("gpu: bptc-diag pixel stage skipped at %llx %ux%u (off=%d lw%%8=%u lh%%4=%u): heap-corruption guard, see the build 15.1 comment\n",(unsigned long long)t->gva,t->w,t->h,bdiag_off,(unsigned)(lw%8),(unsigned)(lh%4)); } }
+          if(!bdiag_pix || bdiag_off || (lw%8) || (lh%4)){ if(bdiag_pix && bskip_said<8){ bskip_said++; LOG("gpu: bptc-diag pixel stage skipped at %llx %ux%u (off=%d lw%%8=%u lh%%4=%u): heap-corruption guard, see the build 15.1 comment\n",(unsigned long long)t->gva,t->w,t->h,bdiag_off,(unsigned)(lw%8),(unsigned)(lh%4)); } }
           else { bdiag_n++;
           u32 kind= (f->ifmt==0x8E8C || f->ifmt==0x8E8D)? 7 : 8;   /* BC7 family / BC6H family */
           u32 lsz0=(u32)(rowb*th); double cr=0,cg=0,cbl=0,ar=0,ag=0,ab=0,gr=0,gg=0,gb=0; u64 cn=0,an=0,gn=0, neg=0, bad=0; float mn=1e30f, mx=-1e30f;
