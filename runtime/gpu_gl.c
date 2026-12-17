@@ -4651,12 +4651,15 @@ static void frame_stats(void){
     g_lf_run= light? g_lf_run+1 : 0; g_lf_light= g_lf_run>=2;
     g_lf_reveal= g_lf_run>=30;
     g_lf_wait_ns=0;
-    { /* light-ramp arm/disarm + rising flag (see g_lr_* decl) */
+    { /* light-ramp arm/disarm + rising flag (see g_lr_* decl). Arm at the light->full transition (the reveal
+           moment), after ANY run of 2+ light frames: a save-load can stay light for 20+ s and the ramp can start
+           20 s after the run first passed 30 frames (Dec 17 session: light 41.8-63 s, ramp from 63.5 s), so keying
+           the arm on the 30-frame threshold armed it mid-load and the window expired before the reveal */
       if(g_lr_nohold<0) g_lr_nohold=getenv("SWR_NO_LIGHT_HOLD")!=NULL;
-      static int wasrev; int rev=g_lf_reveal&&!g_lr_nohold;
-      if(rev&&!wasrev){ g_lr_armed=1; g_lr_arm_f=g_frame; g_lr_up=0; g_lr_calm=0; g_lr_rising=0; g_lr_hold_n=0; g_lr_prev=-1e30;
-        LOG("gpu: light-ramp hold armed at reveal (frame %u, SWR_NO_LIGHT_HOLD=1 disables)\n",(unsigned)g_frame); }
-      wasrev=rev;
+      static int pl, pr; int arm= pl && !light && pr>=2 && !g_lr_nohold;
+      if(arm){ g_lr_armed=1; g_lr_arm_f=g_frame; g_lr_up=0; g_lr_calm=0; g_lr_rising=0; g_lr_hold_n=0; g_lr_prev=-1e30;
+        LOG("gpu: light-ramp hold armed at reveal (frame %u after %u light frames, SWR_NO_LIGHT_HOLD=1 disables)\n",(unsigned)g_frame,pr); }
+      pl=light; pr=g_lf_run;
       if(g_lr_armed){ float v=lr_v0();
         if(v<-1e29f){ g_lr_armed=0; g_lr_rising=0; }
         else if(g_lr_prev<-1e29){ g_lr_prev=v; }
