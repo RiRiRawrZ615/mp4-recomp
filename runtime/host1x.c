@@ -184,6 +184,7 @@ static ISVCDecoder* g_decs[H1_STREAMS];
 #endif
 static int g_dec_fail;
 static u8* g_fy; static u8* g_fuv; static u32 g_fw, g_fh, g_fcap, g_fuv_cap; static u32 g_vframes;
+volatile u64 g_vic_miss_ns, g_vic_dec_ns;   /* 2026-12-17: last strict VIC miss / last decoded picture; the present side holds the stale VIC surface off screen while a miss is newer than any decode (the 1 ms garbage flicker at FMV start) */
 /* NVDEC current-picture surfaces are addressed by VIC's input plane offsets.
    Keep independent pictures instead of converting whichever stream decoded last. */
 typedef struct {u64 luma,display,used,owner;u8*y,*uv;u32 w,h,cap,frame;} DecodedSurface;
@@ -469,11 +470,12 @@ static void vic_execute(u32* r){
     if(left>0){ left--; if(!g_regs_trace) g_regs_trace=fopen("nvdec_regs.txt","w"); FILE* tf=g_regs_trace; if(tf){ fprintf(tf,"VIC %x frame %d owner %s\n",r[0x400/4],picture? (int)picture->frame : -1,picture&&picture->owner? (const char*)(uintptr_t)picture->owner : "-"); fflush(tf); } } }
   if(!picture){ static u32 miss; int strict=g_h264_filed;
     if(++miss<=4 || miss%600==0) LOG("video: VIC input surface %llx has no decoded picture (%u so far): %s\n",(unsigned long long)((u64)r[0x400/4]<<8),miss,strict? "output left as it was" : "nearest match used");
+    g_vic_miss_ns=plat_ns();
     /* with H.264 every picture is filed by its surface, so a miss is a surface not decoded yet (a video starting).
        The fallbacks below (newest picture of the same size, else the last one decoded on any channel) then showed a
        picture of another video: Metroid Prime 4's title screen flashed in its intro. They stay for VP9 */
     if(strict) return; }
-  if(picture){fy=picture->y;fuv=picture->uv;fw=picture->w;fh=picture->h;}
+  if(picture){fy=picture->y;fuv=picture->uv;fw=picture->w;fh=picture->h; g_vic_dec_ns=plat_ns();}
   { static u32 nv; nv++; if(nv%120==0) LOG("video: %u VIC jobs so far\n",nv); }
   u64 ly=(u64)r[0x720/4]<<8, lc=(u64)r[0x724/4]<<8, cfg_iova=(u64)r[0x708/4]<<8;
   u8* cs=iova_ptr(cfg_iova,0x28); u64 cfg=0; if(cs) memcpy(&cfg,cs+0x20,8);
