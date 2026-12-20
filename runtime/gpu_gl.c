@@ -4481,8 +4481,15 @@ static void mp_scan_thread(void* arg){ plat_diag_role("shader-scan"); (void)arg;
   u64* seen=calloc(1u<<17,8); u32 nseen=0; if(!seen) return;
   static u64 b_addr[8192], b_fp[8192]; static u32 b_size[8192]; static u8 b_had[8192];
   int all=getenv("SWR_SCAN_FULL")!=NULL, woke=0;
+  /* Adaptive full-pass backoff: a full pass reads every GPU buffer (GB-scale and seconds-long late in a
+     session) and by then usually finds 0 new. After 2 consecutive 0-new full passes the full-pass interval
+     widens 12 -> 48 -> 192 passes (capped); a pass that finds new shaders resets it to 12. A wake (a draw
+     that missed the scanner) still forces an immediate full pass and resets the backoff.
+     SWR_SCAN_BACKOFF=0: the old fixed %12 cadence. */
+  int backoff=getenv("SWR_SCAN_BACKOFF")==NULL;
+  u32 full_every=12, zero_streak=0; long next_full=10;
   for(int pass=0;;pass++){
-    int full= all || woke || pass<10 || pass%12==0;
+    int full= all || woke || pass<10 || (backoff? (long)pass>=next_full : pass%12==0);
     u64 ts=plat_ns(), bytes=0, skipped=0; u32 nbuf=0, nfound0=nseen;
     for(u32 h=1;h<8192;h++){ u64 a=nvmap_addr(h); u32 n=nvmap_size(h); if(!a || n<128) continue;
       MemBlock b; mem_query(a,&b); if(!(b.perm&PERM_R) || a<b.addr || a-b.addr+n>b.size) continue;
@@ -4500,6 +4507,11 @@ static void mp_scan_thread(void* arg){ plat_diag_role("shader-scan"); (void)arg;
         g_mp[g_mp_n++]=(MemProg){copy,avail,stage,hh,plat_ns()}; pm_unlock(&g_mp_m); } }
     if(pass<4 || pass%60==0 || getenv("SWR_TRACE_SCAN")) LOG("shaders: scan pass %d (%s%s): %u buffers, %.0f MB read, %.0f MB unchanged, %.1f ms, %u new\n",pass,full? "full" : "changed",woke? ", woken" : "",
       nbuf,bytes/1048576.0,skipped/1048576.0,(plat_ns()-ts)/1e6,nseen-nfound0);
+    if(full && backoff){ u32 nnew=nseen-nfound0;
+      if(nnew || woke){ zero_streak=0; full_every=12; }
+      else if(++zero_streak>=2 && full_every<192){ full_every= full_every>=48? 192 : 48;
+        LOG("shaders: scan backoff: no new shaders in full passes, full-pass interval now %u passes (SWR_SCAN_BACKOFF=0: off)\n",full_every); }
+      next_full=(long)pass+full_every; }
     woke=0;
     { u64 until=plat_ns()+(pass<10? 2000000000ull : 5000000000ull);   /* or sooner when a draw found a shader it had missed */
       while(plat_ns()<until){ if(__atomic_exchange_n(&g_mp_wake,0,__ATOMIC_ACQ_REL)){ woke=1; break; } plat_sleep_ns(20000000); } } } }
