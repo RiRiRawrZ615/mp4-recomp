@@ -264,7 +264,7 @@ static GlFmt rt_format(u32 f){
 typedef struct Tex {
   u64 gva; u32 w, h, d, levels, target; u32 fkey; GlFmt f;
   u32 bl, bh, bd, pitch; u64 size;
-  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes; u8 atmo; u32 prov_stable; u8 prov;
+  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes; u8 atmo; u32 prov_stable; u8 prov; u32 prov_slow_n;
   GLuint pre; u32 pre_wgen, pre_w, pre_h; int pre_lv;   /* box-averaged copy for downsampling reads at a high resolution scale */
   struct Tex* next;
   u32 lsig[16];   /* layered_from_rts: each level's source signature at its last copy */
@@ -884,6 +884,8 @@ static int getenv_cached_nomip(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_
 static int getenv_cached_coherence(void){ static int v=-1; if(v<0) v=getenv("SWR_TEXTURE_COHERENCE_TEST")!=NULL; return v; }
 static int getenv_cached_dynrefresh(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_DYN_REFRESH")!=NULL; return v; }
 static int getenv_cached_prov(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_PROVISIONAL")!=NULL; return v; }
+/* build 25: slow full-hash re-check cadence (frames) for settled provisional textures. SWR_PROV_SLOW_S=0: build 21 graduation */
+static u32 getenv_prov_slow_frames(void){ static int v=-1; if(v<0){ const char* e=getenv("SWR_PROV_SLOW_S"); int sec=e&&e[0]? atoi(e) : 5; v=sec>0? sec*60 : 0; } return (u32)v; }
 static int getenv_cached_depthregs(void){ static int v=-1; if(v<0) v=getenv("SWR_DEPTH_REGS")!=NULL; return v; }
 
 /* the render target holding face/layer y of a level: its own RT, or layer y of the level's RT drawn with all layers
@@ -1231,10 +1233,16 @@ static Tex* tex_from_tic_(u32* tic){
         t->frame_checked=g_frame; t->next_check=g_frame+4;
         if(g_prov_bud>=(i64)t->size){ g_prov_bud-=(i64)t->size; st_tex_chk+=t->size;
           u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
-          if(hh!=t->hash){ t->hash=hh; t->prov_stable=0; t->dyn_refreshes++; tex_upload(t); t->stable=0;
-            static int prov_said2; if(prov_said2<12){ prov_said2++; LOG("gpu: provisional texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } }
-          else if(++t->prov_stable>=2){ t->prov=0;
-            static int prov_said3; if(prov_said3<12){ prov_said3++; LOG("gpu: provisional texture %ux%u at %llx: bytes settled after %u refresh(es), normal checking resumes\n",t->w,t->h,(unsigned long long)t->gva,t->dyn_refreshes); } } }
+          if(hh!=t->hash){ t->hash=hh; t->prov_stable=0; if(t->prov==2) t->prov=1; t->dyn_refreshes++; tex_upload(t); t->stable=0;
+            static int prov_said2; if(prov_said2<64){ prov_said2++; LOG("gpu: provisional texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } }
+          else { if(t->prov==2){ if(++t->prov_slow_n>=24){ t->prov=0;
+                 static int prov_said5; if(prov_said5<12){ prov_said5++; LOG("gpu: provisional texture %ux%u at %llx: retired to normal checking after %u slow re-checks with no change\n",t->w,t->h,(unsigned long long)t->gva,t->prov_slow_n); } }
+               else t->next_check=g_frame+getenv_prov_slow_frames(); }
+             else if(++t->prov_stable>=2){ u32 slowf=getenv_prov_slow_frames();
+               if(slowf){ t->prov=2; t->prov_slow_n=0; t->next_check=g_frame+slowf;
+                 static int prov_said4; if(prov_said4<24){ prov_said4++; LOG("gpu: provisional texture %ux%u at %llx: bytes settled after %u refresh(es), slow re-check every %u frames (SWR_PROV_SLOW_S=0: old graduation)\n",t->w,t->h,(unsigned long long)t->gva,t->dyn_refreshes,slowf); } }
+               else { t->prov=0;
+                 static int prov_said3; if(prov_said3<64){ prov_said3++; LOG("gpu: provisional texture %ux%u at %llx: bytes settled after %u refresh(es), normal checking resumes\n",t->w,t->h,(unsigned long long)t->gva,t->dyn_refreshes); } } } } }
         return t; }
       /* change check: frequent at first, backs off while the texture stays the same, capped in MB per frame */
       if(t->frame_checked!=g_frame && (i32)(g_frame-t->next_check)>=0){
@@ -4485,7 +4493,9 @@ static const char* mp_why_unseen(u64 h, int stage){ static char w[96]; if(g_mp_o
    SWR_SCAN_FULL=1: every pass full, as before */
 static u64 mp_fingerprint(const u8* p, u32 n){ u64 h=n; for(u32 o=0;o+8<=n;o+=4096){ u64 w; memcpy(&w,p+o,8); h=(h^w)*0x100000001B3ull; }
   u64 w; memcpy(&w,p+n-8,8); return (h^w)*0x100000001B3ull; }
+static u64 g_scan_cap_bytes;   /* build 25: per-pass read cap with carryover (SWR_SCAN_CAP_MB, default 512, 0=unlimited) */
 static void mp_scan_thread(void* arg){ plat_diag_role("shader-scan"); (void)arg; plat_thread_low_priority();
+  { const char* e=getenv("SWR_SCAN_CAP_MB"); long mb=e&&e[0]? atol(e) : 512; g_scan_cap_bytes=(u64)mb<<20; }
   u64* seen=calloc(1u<<17,8); u32 nseen=0; if(!seen) return;
   static u64 b_addr[8192], b_fp[8192]; static u32 b_size[8192]; static u8 b_had[8192];
   int all=getenv("SWR_SCAN_FULL")!=NULL, woke=0;
@@ -4513,6 +4523,7 @@ static void mp_scan_thread(void* arg){ plat_diag_role("shader-scan"); (void)arg;
     for(u32 h=1;h<8192;h++){ u64 a=nvmap_addr(h); u32 n=nvmap_size(h); if(!a || n<128) continue;
       MemBlock b; mem_query(a,&b); if(!(b.perm&PERM_R) || a<b.addr || a-b.addr+n>b.size) continue;
       const u8* buf=GP(a); u64 fp=mp_fingerprint(buf,n);
+      if(g_scan_cap_bytes && bytes>=g_scan_cap_bytes) break;   /* deferred buffers stay stale and get read by the next pass */
       if(!full && b_addr[h]==a && b_size[h]==n && b_fp[h]==fp && (bhad_gate || !b_had[h])){ skipped+=n; continue; }
       b_addr[h]=a; b_size[h]=n; b_fp[h]=fp; bytes+=n; nbuf++;
       for(u64 o=0;o+128<=n;o+=4){ u32 w0; memcpy(&w0,buf+o,4); if(((w0>>5)&31)!=3 || ((w0&31)!=1 && (w0&31)!=2)) continue;

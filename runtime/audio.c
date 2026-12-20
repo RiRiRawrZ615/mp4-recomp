@@ -206,13 +206,18 @@ static int g_play2_hold(void){ static int c=-1; if(c<0){ const char*e=getenv("SW
    across a detected re-base: an ask below 55% of the level this voice was at holds it until the ask returns or 120 ms
    pass, whichever comes first. A voice still climbing into a sound never holds, and a collapse to silence is left
    alone. SWR_AUDIO_RAMP_HOLD=0: the game's own volume, unheld */
-static int g_ramp_hold_on(void){ static int c=-1; if(c<0){ const char*e=getenv("SWR_AUDIO_RAMP_HOLD"); c=e&&e[0]?(atoi(e)!=0):1; } return c; }
+static u32 g_hot_tick; static int g_ramp_hold_on(void){ static int c=-1; if(c<0){ const char*e=getenv("SWR_AUDIO_RAMP_HOLD"); c=e&&e[0]?(atoi(e)!=0):1; } return c; }
 /* Build 24: the pop-ladder gate. The ladder re-bases to about a sixth (16.7%); a 30% gate still catches it
    while letting gradual near-wall attenuation (occlusion, typically a move that stays above ~30% of the
    level) through unheld. The old 55% gate held real attenuation and flickered it against the new level.
    SWR_RAMP_GATE=0.55: the old gate exactly. */
 static float g_ramp_gate(void){ static float c=-1; if(c<0){ const char*e=getenv("SWR_RAMP_GATE"); c=e&&e[0]?(float)atof(e):0.30f; } return c; }
 static float ramp_est_[AV], ramp_hold_[AV]; static int ramp_n_[AV];
+/* build 25: per-voice hot meter so the periodic audio line can NAME the loud voices
+   (the 2026-12-19 right-channel-hot electrical SFX had no ID attached to it). */
+static float g_hot_v[256]; static u32 g_hot_t[256];
+static int g_lim_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_MASTER_LIMIT"); c=e&&e[0]? 1:0; } return c; }
+static void hot_note(u32 id, float a){ if(id<256){ if(a>g_hot_v[id]) g_hot_v[id]=a; g_hot_t[id]=g_hot_tick; } }
 static float vol_ramp_hold(u32 id,float ask){
   if(!g_ramp_hold_on()) return ask;
   float est=ramp_est_[id];
@@ -385,7 +390,7 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
         if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
         if(!r->logged_voice){r->logged_voice=1;LOG("audio: first voice %u, format %u, %u channels, %u Hz, volume %.3f, mix %u, %u buffers\n",id,vi[0xB],au32(vi+0x18),rate,volume,mix,v->nq);}
         int n=0;for(;n<AF&&v->nq;n++){ABuffer*b=&v->q[0];u32 at=(u32)v->position;if(at>=b->frames)at=b->frames-1;u32 next=at+1;if(next>=b->frames)next=b->loop?0:at;float fraction=(float)(v->position-at);
-          for(u32 ch=0;ch<b->channels;ch++){float value=b->pcm[at*b->channels+ch]+(b->pcm[next*b->channels+ch]-b->pcm[at*b->channels+ch])*fraction;value=abiquad(v,vi,ch,value)*volume;
+          for(u32 ch=0;ch<b->channels;ch++){float value=b->pcm[at*b->channels+ch]+(b->pcm[next*b->channels+ch]-b->pcm[at*b->channels+ch])*fraction;value=abiquad(v,vi,ch,value)*volume; hot_note(vi? 0:0, 0); hot_note((u32)vi[0], value<0?-value:value);
             if(st){for(u32 k=ch;k<st->count;k+=b->channels){if(st->ids[k]>=ASD)continue;const ADest*d=&r->dest[st->ids[k]];if(!d->used||d->mix>=AM||!r->mix[d->mix].valid)continue;
                 u32 dc=r->mix[d->mix].count>24?24:r->mix[d->mix].count;for(u32 dst=0;dst<dc;dst++){float gain=d->volume[dst];if(gain)r->samples[((size_t)d->mix*24+dst)*AF+n]+=value*gain;}}
               continue;}
@@ -414,7 +419,7 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
   if(o->u[3]==0){i16 pcm[AF*2];extern int g_opt_volume;float final_volume=(r->mix[0].valid?r->mix[0].volume:1)*(float)g_opt_volume*0.01f;   /* [Audio] volume, live */float peak=0;
     {static int checked;static FILE*csv;if(!checked){checked=1;const char*e=getenv("SWR_AUDIO_MIX_CSV");if(e&&*e){csv=fopen(e,"w");if(csv)fprintf(csv,"ns,tick,active,sink_count,input,source,rms,peak\n");}}
       if(csv&&r->ticks%40==0){for(u32 ch=0;ch<r->sink_count;ch++){u32 source=r->sink_inputs[ch];if(source>=24)continue;double sum=0;float peak=0;for(int n=0;n<AF;n++){float value=r->samples[(size_t)source*AF+n]*final_volume;sum+=(double)value*value;if(fabsf(value)>peak)peak=fabsf(value);}fprintf(csv,"%llu,%llu,%u,%u,%u,%u,%.8f,%.8f\n",(unsigned long long)plat_ns(),(unsigned long long)r->ticks,active,r->sink_count,ch,source,sqrt(sum/AF),peak);}fflush(csv);}}
-    for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(absolute>g_audio_side[ch])g_audio_side[ch]=absolute;if(sample>0.9999695f){sample=0.9999695f;g_audio_clipped++;}if(sample< -1){sample= -1;g_audio_clipped++;}pcm[n*2+ch]=(i16)lrintf(sample*32768);}
-    aoutput(pcm);acapture(pcm);if(r->ticks%1000==0){LOG("audio: %u active voices, final mix volume %.3f, peak %.4f, left %.4f right %.4f, sink channels %u; since the last line %llu voice blocks ran out of sound early, %llu real gaps (a voice ran dry, then got more sound), %llu samples clipped\n",active,final_volume,peak,g_audio_side[0],g_audio_side[1],r->sink_count,(unsigned long long)g_audio_starved,(unsigned long long)g_audio_gaps,(unsigned long long)g_audio_clipped);g_audio_starved=0;g_audio_clipped=0;g_audio_gaps=0;g_audio_side[0]=g_audio_side[1]=0;}
+    for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;{ static float g_lim_env; static u64 g_lim_said; if(!g_lim_off()){ float a=fabsf(sample); if(a>g_lim_env) g_lim_env=a; else g_lim_env+=(a-g_lim_env)*0.00003f; if(g_lim_env>0.85f){ float g2=0.85f/g_lim_env; sample*=g2; if(g_lim_said<8){ g_lim_said++; LOG("audio: master limiter engaged, env %.2f gain %.2f (SWR_NO_MASTER_LIMIT=1: off)\n",g_lim_env,g2); } } } }float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(absolute>g_audio_side[ch])g_audio_side[ch]=absolute;if(sample>0.9999695f){sample=0.9999695f;g_audio_clipped++;}if(sample< -1){sample= -1;g_audio_clipped++;}pcm[n*2+ch]=(i16)lrintf(sample*32768);}
+    aoutput(pcm);acapture(pcm);if(r->ticks%1000==0){ g_hot_tick=r->ticks; { u32 b0=0,b1=0,b2=0; for(u32 q=0;q<256;q++){ float a=g_hot_v[q]; if(a>=g_hot_v[b0]){b2=b1;b1=b0;b0=q;} else if(a>g_hot_v[b1]){b2=b1;b1=q;} else if(a>g_hot_v[b2]){b2=q;} } if(g_hot_v[b0]>0.5f) LOG("audio: hot voices: %u(%.2f) %u(%.2f) %u(%.2f)\n",b0,g_hot_v[b0],b1,g_hot_v[b1],b2,g_hot_v[b2]); for(u32 q=0;q<256;q++) g_hot_v[q]=0; } LOG("audio: %u active voices, final mix volume %.3f, peak %.4f, left %.4f right %.4f, sink channels %u; since the last line %llu voice blocks ran out of sound early, %llu real gaps (a voice ran dry, then got more sound), %llu samples clipped\n",active,final_volume,peak,g_audio_side[0],g_audio_side[1],r->sink_count,(unsigned long long)g_audio_starved,(unsigned long long)g_audio_gaps,(unsigned long long)g_audio_clipped);g_audio_starved=0;g_audio_clipped=0;g_audio_gaps=0;g_audio_side[0]=g_audio_side[1]=0;}
   }r->ticks++;
 }
