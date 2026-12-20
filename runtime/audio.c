@@ -207,6 +207,11 @@ static int g_play2_hold(void){ static int c=-1; if(c<0){ const char*e=getenv("SW
    pass, whichever comes first. A voice still climbing into a sound never holds, and a collapse to silence is left
    alone. SWR_AUDIO_RAMP_HOLD=0: the game's own volume, unheld */
 static int g_ramp_hold_on(void){ static int c=-1; if(c<0){ const char*e=getenv("SWR_AUDIO_RAMP_HOLD"); c=e&&e[0]?(atoi(e)!=0):1; } return c; }
+/* Build 24: the pop-ladder gate. The ladder re-bases to about a sixth (16.7%); a 30% gate still catches it
+   while letting gradual near-wall attenuation (occlusion, typically a move that stays above ~30% of the
+   level) through unheld. The old 55% gate held real attenuation and flickered it against the new level.
+   SWR_RAMP_GATE=0.55: the old gate exactly. */
+static float g_ramp_gate(void){ static float c=-1; if(c<0){ const char*e=getenv("SWR_RAMP_GATE"); c=e&&e[0]?(float)atof(e):0.30f; } return c; }
 static float ramp_est_[AV], ramp_hold_[AV]; static int ramp_n_[AV];
 static float vol_ramp_hold(u32 id,float ask){
   if(!g_ramp_hold_on()) return ask;
@@ -214,8 +219,10 @@ static float vol_ramp_hold(u32 id,float ask){
   if(ramp_n_[id]){
     if(ask>=est*0.98f||ramp_n_[id]>24){ ramp_n_[id]=0; if(ask>est*0.6f) est=ask; }
     else return ramp_hold_[id];
-  } else if(ask<est*0.55f&&ask>est*0.05f&&est>1e-4f){
-    ramp_hold_[id]=est; ramp_n_[id]=1; return est;
+  } else if(ask<est*g_ramp_gate()&&ask>est*0.05f&&est>1e-4f){
+    ramp_hold_[id]=est; ramp_n_[id]=1;
+    { static u64 lt; u64 nw=plat_ns(); if(nw-lt>5000000000ull){ lt=nw; LOG("audio: ramp hold: voice %u held at %.2f over an ask of %.2f (gate %.2f, SWR_RAMP_GATE=0.55 for the old gate)\n",id,est,ask,g_ramp_gate()); } }
+    return est;
   }
   if(ask>=est*0.6f) est=ask;   /* no absolute floor: track whatever level this voice sits at */
   ramp_est_[id]=est;
@@ -312,7 +319,7 @@ static void aeffects_run(ARenderer*r,u32 mix){
       for(int c=0;c<nch;c++){int in=(signed char)q[c],out=(signed char)q[6+c];if(in<0||in>=24||out<0||out>=24)continue;
         float*src=r->samples+((size_t)mix*24+in)*AF,*dst=r->samples+((size_t)mix*24+out)*AF;if(dst!=src)memcpy(dst,src,AF*sizeof(float));io[c]=dst;}
       areverb(f->rv,io,nch,nch==6?3:-1);}
-    else{static u32 warned;if(f->type<32&&!(warned&(1u<<f->type))){warned|=1u<<f->type;LOG("audio: effect type %u is not modelled (mix %u)\n",f->type,mix);}}}
+    else{static u32 warned;if(f->type<32&&!(warned&(1u<<f->type))){warned|=1u<<f->type;LOG("audio: effect type %u is not modelled (mix %u)\n",f->type,mix);{char hx[100];u32 nn=0x20;for(u32 k=0;k<nn;k++)snprintf(hx+k*3,4,"%02x ",f->param[k]);hx[nn*3-1]=0;LOG("audio: effect type %u first %u param bytes: %s (enabled %u)\n",f->type,nn,hx,(u32)f->enabled);}}}}
 }
 static void agroups(ARenderer*r,double*e){for(int g=0;g<4;g++)for(int c=0;c<6;c++){const float*x=r->samples+((size_t)24+g*6+c)*AF;for(int n=0;n<AF;n++)e[g]+=(double)x[n]*x[n];}}
 static void aeffects(ARenderer*r,u32 mix){
