@@ -4234,8 +4234,16 @@ static void aw_thread(void* arg){ plat_diag_role("cache-writer"); (void)arg; pla
     if(!j){ plat_sleep_ns(20000000); continue; }
     FILE* f=fopen(j->path,j->append? "ab" : "wb"); if(f){ fwrite(j->data,1,j->n,f); fclose(f); } free(j->data); free(j); } }
 
+/* "A record is never left out for that" (Eden shader_cache_v2 cache_writer), at exit: whatever the
+   writer thread still holds is written synchronously here, with a 3 s deadline so quit can't hang.
+   Jobs are taken under the same lock, so nothing is written twice. Build 23 POC. */
+static void aw_drain_exit(void){ u64 dl=plat_ns()+3000000000ull;
+  for(;;){ pm_lock(&g_aw_m); AwJob* j=g_aw_head; if(j){ g_aw_head=j->next; if(!g_aw_head) g_aw_tail=NULL; } pm_unlock(&g_aw_m);
+    if(!j){ if(plat_ns()>dl) break; plat_sleep_ns(1000000); continue; }
+    FILE* f=fopen(j->path,j->append? "ab" : "wb"); if(f){ fwrite(j->data,1,j->n,f); fclose(f); } free(j->data); free(j);
+    if(plat_ns()>dl) break; } }
 static void aw_write(const char* path, const void* d, size_t n, int append){
-  if(!g_aw_on){ pm_init(&g_aw_m); g_aw_on= plat_thread(aw_thread,NULL,256*1024)? -1 : 1; }
+  if(!g_aw_on){ pm_init(&g_aw_m); g_aw_on= plat_thread(aw_thread,NULL,256*1024)? -1 : 1; if(g_aw_on==1) atexit(aw_drain_exit); }
   if(g_aw_on<0){ FILE* f=fopen(path,append? "ab" : "wb"); if(f){ fwrite(d,1,n,f); fclose(f); } return; }
   AwJob* j=calloc(1,sizeof *j); snprintf(j->path,sizeof j->path,"%s",path); j->data=malloc(n?n:1); memcpy(j->data,d,n); j->n=n; j->append=append;
   pm_lock(&g_aw_m); if(g_aw_tail) g_aw_tail->next=j; else g_aw_head=j; g_aw_tail=j; pm_unlock(&g_aw_m); }
@@ -4488,13 +4496,24 @@ static void mp_scan_thread(void* arg){ plat_diag_role("shader-scan"); (void)arg;
      SWR_SCAN_BACKOFF=0: the old fixed %12 cadence. */
   int backoff=getenv("SWR_SCAN_BACKOFF")==NULL;
   u32 full_every=12, zero_streak=0; long next_full=10;
+  /* Wake cooldown + shader-buffer gate (build 23 POC, 2026-12-19): in a new area a missed draw sets
+     g_mp_wake and the next pass goes full right away; that fired repeatedly (11 misses/48 s logged) and
+     each full pass is GB-scale late in a session. After a wake-triggered full pass, further wake
+     responses wait SWR_WAKE_COOLDOWN_MS (default 20 s, 0 = off); the flag is kept during the cooldown so
+     expiry still gets one full pass. Separately, changed passes now skip shader-holding buffers whose
+     addr/size/fingerprint are unchanged (SWR_BHAD_GATE=0: old unconditional re-read); a shader truly
+     rewritten in place is still caught by the wake -> full-pass net. */
+  u64 wake_cd_ns=20000000000ull; { const char* e=getenv("SWR_WAKE_COOLDOWN_MS"); if(e) wake_cd_ns=(u64)atol(e)*1000000ull; }
+  u64 last_wake_full=0;
+  int bhad_gate=getenv("SWR_BHAD_GATE")==NULL;
   for(int pass=0;;pass++){
-    int full= all || woke || pass<10 || (backoff? (long)pass>=next_full : pass%12==0);
+    int wcool= woke && wake_cd_ns && last_wake_full && plat_ns()-last_wake_full<wake_cd_ns;
+    int full= all || (woke && !wcool) || pass<10 || (backoff? (long)pass>=next_full : pass%12==0);
     u64 ts=plat_ns(), bytes=0, skipped=0; u32 nbuf=0, nfound0=nseen;
     for(u32 h=1;h<8192;h++){ u64 a=nvmap_addr(h); u32 n=nvmap_size(h); if(!a || n<128) continue;
       MemBlock b; mem_query(a,&b); if(!(b.perm&PERM_R) || a<b.addr || a-b.addr+n>b.size) continue;
       const u8* buf=GP(a); u64 fp=mp_fingerprint(buf,n);
-      if(!full && !b_had[h] && b_addr[h]==a && b_size[h]==n && b_fp[h]==fp){ skipped+=n; continue; }
+      if(!full && b_addr[h]==a && b_size[h]==n && b_fp[h]==fp && (bhad_gate || !b_had[h])){ skipped+=n; continue; }
       b_addr[h]=a; b_size[h]=n; b_fp[h]=fp; bytes+=n; nbuf++;
       for(u64 o=0;o+128<=n;o+=4){ u32 w0; memcpy(&w0,buf+o,4); if(((w0>>5)&31)!=3 || ((w0&31)!=1 && (w0&31)!=2)) continue;
         u32 avail= n-o>0x10000? 0x10000 : (u32)(n-o), len=0; int ty=0; if(!shader_program_check(buf+o,avail,&len,&ty)) continue;
@@ -4512,9 +4531,10 @@ static void mp_scan_thread(void* arg){ plat_diag_role("shader-scan"); (void)arg;
       else if(++zero_streak>=2 && full_every<192){ full_every= full_every>=48? 192 : 48;
         LOG("shaders: scan backoff: no new shaders in full passes, full-pass interval now %u passes (SWR_SCAN_BACKOFF=0: off)\n",full_every); }
       next_full=(long)pass+full_every; }
+    if(full && woke) last_wake_full=plat_ns();   /* wake cooldown starts now (build 23) */
     woke=0;
     { u64 until=plat_ns()+(pass<10? 2000000000ull : 5000000000ull);   /* or sooner when a draw found a shader it had missed */
-      while(plat_ns()<until){ if(__atomic_exchange_n(&g_mp_wake,0,__ATOMIC_ACQ_REL)){ woke=1; break; } plat_sleep_ns(20000000); } } } }
+      while(plat_ns()<until){ if(__atomic_exchange_n(&g_mp_wake,0,__ATOMIC_ACQ_REL)){ if(wake_cd_ns && last_wake_full && plat_ns()-last_wake_full<wake_cd_ns){ __atomic_store_n(&g_mp_wake,1,__ATOMIC_RELAXED); { static u32 sup; if(++sup<=5 || sup%50==0) LOG("shaders: scan wake coalesced (%u so far, %llu ms cooldown)\n",sup,(unsigned long long)(wake_cd_ns/1000000ull)); } } else { woke=1; break; } } plat_sleep_ns(20000000); } } } }
 static void mem_prebuild_step(void){
   if(g_mp_on<0){ g_mp_on= g_opt_prebuild && !g_gles && g_sep==1 && g_worker==1 && g_pcache>0 && !getenv("SWR_NO_MEM_PREBUILD");
     if(g_mp_on){ pm_init(&g_mp_m); if(!g_xs && plat_thread(mp_scan_thread,NULL,512*1024)) g_mp_on=0; }   /* extracting: the files are the scan */
