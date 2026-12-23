@@ -50,6 +50,7 @@ static struct {
 static SDLGC* g_pad_gc; static u64 g_pad_scan;
 static int (*sdl_rumble)(SDLGC*, u16, u16, u32);
 
+static void (*sdl_pump)(void);   /* SDL_PumpEvents: build 26, drives the udev hotplug detection */
 static int (*sdl_gctype)(int);   /* SDL_GameControllerTypeForIndex, SDL 2.0.12+ (optional) */
 static void sdl_load(void){
   static int done; if(done) return; done=1;   /* also called early by backend_pad_family */
@@ -62,11 +63,12 @@ static void sdl_load(void){
   for(int i=0;i<11;i++){ *f[i]=dlsym(h,n[i]); if(!*f[i]){ memset(&sdl,0,sizeof sdl); return; } }
   *(void**)&sdl_rumble=dlsym(h,"SDL_GameControllerRumble");   /* SDL 2.0.9+; optional */
   *(void**)&sdl_gctype=dlsym(h,"SDL_GameControllerTypeForIndex");
+  *(void**)&sdl_pump=dlsym(h,"SDL_PumpEvents");
   LOG("controllers: SDL2 ready, SDL_GameControllerRumble %s\n", sdl_rumble? "resolved":"MISSING");
   /* buttons by position like on Windows, also for Nintendo controllers that SDL would map by label */
   sdl.SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS","0");
   sdl.SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
-  if(sdl.Init(0x2000 /* SDL_INIT_GAMECONTROLLER */)){ memset(&sdl,0,sizeof sdl); return; }
+  if(sdl.Init(0x2000u | 0x4000u /* SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS: build 26, so a pad attached mid-session is seen */)){ memset(&sdl,0,sizeof sdl); return; }
 }
 
 /* the kind of controller connected, for the button icons (svc_fs.c), asked before the window exists: 1 Xbox or any
@@ -83,14 +85,18 @@ static void pad_poll(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
   if(!sdl.Init) return;
   sdl.Update();
   if(g_pad_gc && !sdl.Attached(g_pad_gc)){ sdl.Close(g_pad_gc); g_pad_gc=NULL; LOG("controllers: disconnected\n"); }
-  if(!g_pad_gc){ u64 now=plat_ns(); if(now-g_pad_scan<1000000000ull) return; g_pad_scan=now;
+  if(!g_pad_gc){ u64 now=plat_ns(); if(now-g_pad_scan<500000000ull) return; g_pad_scan=now;
+    /* build 26: pump SDL's event queue before rescanning. A controller attached mid-session never appeared in the
+       joystick list without this (RiRi 2026-12-23: "mp4 port doesn't support controller hotplug btw lol. had to
+       restart with PS4 controller connected in advance") */
+    if(sdl_pump) sdl_pump();
     /* build 17: honour [Input] controller_index here too - it was win32-only, so on Linux the first pad SDL
        ever enumerated (often a pad left plugged in) always won and the ini key did nothing: RiRi's Moonlight
        session kept getting the plugged-in DS4 instead of Sunshine's virtual Xbox pad. 1-based count of game
        controllers in enumeration order, 0 = the first (old behaviour) */
     { extern int g_opt_ctrl_index; int k=0;
       for(int i=0;i<sdl.NumJoysticks() && !g_pad_gc;i++) if(sdl.IsGameController(i)){ k++; if(g_opt_ctrl_index<=0 || k==g_opt_ctrl_index) g_pad_gc=sdl.Open(i); } }
-    if(!g_pad_gc) return;
+    if(!g_pad_gc){ static u64 said; if(now-said>10000000000ull){ said=now; LOG("controllers: no game controller attached, rescanning (%d joysticks seen, event pump %s)\n", sdl.NumJoysticks(), sdl_pump? "on":"missing"); } return; }
     LOG("controllers: %s\n",sdl.Name(g_pad_gc)? sdl.Name(g_pad_gc) : "connected"); }
   SDLGC* g=g_pad_gc;
   /* SDL names buttons by Xbox position: A bottom, B right, X left, Y top */

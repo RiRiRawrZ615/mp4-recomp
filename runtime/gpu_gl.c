@@ -896,8 +896,29 @@ static Tex* lay_src(u64 base, u64 lsz, u32 y, int* layer){
   Tex* b=tex_find_rt(base); *layer=-1;
   if(b && b->vol && b->vol->target==GL_TEXTURE_2D_ARRAY && y<b->vol->d && b->vol->wtick==b->wtick){ *layer=(int)y; return b; }
   return tex_find_rt(base+(u64)y*lsz); }
+/* build 26: layered (RT-assembled) texture work accounting + a per-frame budget.
+   RiRi's 2026-12-23 session: the GPU thread spent 3400 ms a frame in here with "GPU thread CPU busy 0%"
+   (parked inside a driver call) and the guest clock sat on its 30 s cap, which is the 33.9 s cutscene freeze.
+   The budget stops one frame from handing the GPU thread more copies than it can finish; the accounting splits
+   a slow call into sig walk / copies / mip generation / storage / readback and names the texture.
+   SWR_LAY_CAP=<copies a frame, default 96, 0 = unlimited>, SWR_LAY_MS=<ms a frame, default 250, 0 = off>,
+   SWR_LAY_SLOW_MS=<log a single call slower than this, default 50, 0 = off> */
+static u32 g_lay_copies, g_lay_frame, g_lay_calls, g_lay_defer, g_lay_copy_tot;
+static u64 g_lay_fr_t0;
+static int lay_budget_over(void){
+  static int cap=-1, msv=-1;
+  if(cap<0){ const char* e=getenv("SWR_LAY_CAP"); cap= e&&e[0]? atoi(e) : 96; if(cap<0) cap=0; }
+  if(msv<0){ const char* e=getenv("SWR_LAY_MS"); msv= e&&e[0]? atoi(e) : 250; if(msv<0) msv=0; }
+  if(cap && (int)g_lay_copies>=cap) return 1;
+  if(msv && g_lay_fr_t0 && plat_ns()-g_lay_fr_t0 > (u64)msv*1000000ull) return 1;
+  return 0;
+}
 static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, GlFmt f, u32 fkey, u32 bl, u32 bh, u32 bd){
   if(!p_cis || levels>15 || d<1) return NULL;
+  if(g_lay_frame!=(u32)g_frame){ g_lay_frame=(u32)g_frame; g_lay_copies=0; g_lay_fr_t0=plat_ns(); }
+  u64 lay_z=plat_ns(), lay_sig_t=0, lay_cpy_t=0, lay_gen_t=0, lay_crt_t=0, lay_rd_t=0;
+  int lay_over=0; u32 lay_copies0=g_lay_copies;
+  g_lay_calls++;
   u64 loff[16], lsz=0; for(u32 l=0;l<levels;l++){ loff[l]=lsz; lsz+= bl? bl_level_size(w,h,1,&f,bh,bd,l,NULL) : 0; }
   if(!bl) return NULL;
   if(d>1){ u64 al=512ull<<bh; lsz=(lsz+al-1)/al*al; }
@@ -905,13 +926,14 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
   if(c && (c->w!=w || c->h!=h || c->d!=d || c->levels!=levels || c->target!=target || c->fkey!=rt0->fkey)){
     glDeleteTextures(1,&c->id); if(c->view) glDeleteTextures(1,&c->view); free(c); c=rt0->lay=NULL; g_fb_sig_ok=0; g_tmap_gen++; }
   u32 W0=SC(w), H0=SC(h);
-  if(!c){ g_tmap_gen++; c=calloc(1,sizeof *c); c->gva=gva; c->w=w; c->h=h; c->d=d; c->levels=levels; c->target=target; c->f=rt0->f; c->fkey=rt0->fkey; c->is_rt=1; c->bl=1; c->bh=bh;
+  if(!c){ u64 ct0=plat_ns(); g_tmap_gen++; c=calloc(1,sizeof *c); c->gva=gva; c->w=w; c->h=h; c->d=d; c->levels=levels; c->target=target; c->f=rt0->f; c->fkey=rt0->fkey; c->is_rt=1; c->bl=1; c->bh=bh;
     c->swz[0]=GL_RED; c->swz[1]=GL_GREEN; c->swz[2]=GL_BLUE; c->swz[3]=GL_ALPHA;
     glGenTextures(1,&c->id); glBindTexture(target,c->id);
     if(target==GL_TEXTURE_CUBE_MAP || target==GL_TEXTURE_2D) glTexStorage2D(target,levels,rt0->f.ifmt,W0,H0); else glTexStorage3D(target,levels,rt0->f.ifmt,W0,H0,d);
     glTexParameteri(target,GL_TEXTURE_MAX_LEVEL,0); c->crop_gen=~0u; c->stable=0; rt0->lay=c; mb_reset();
-    static int said; if(said<6){ said++; LOG("gpu: %s %ux%u (%u layers, %u mips) assembled from its render targets (%llx)\n",target==GL_TEXTURE_CUBE_MAP? "cubemap":target==GL_TEXTURE_2D? "mip chain":"array",w,h,d,levels,(unsigned long long)gva); } }
+    static int said; if(said<6){ said++; LOG("gpu: %s %ux%u (%u layers, %u mips) assembled from its render targets (%llx)\n",target==GL_TEXTURE_CUBE_MAP? "cubemap":target==GL_TEXTURE_2D? "mip chain":"array",w,h,d,levels,(unsigned long long)gva); } lay_crt_t+=plat_ns()-ct0; }
   /* signature: which RTs exist and their write counters */
+  u64 sigz0=plat_ns();
   u32 sig=2166136261u; int maxl=-1, anyvol=0;
   for(u32 l=0;l<levels;l++){ int all=1;
     for(u32 y=0;y<d;y++){ int ly; Tex* r=lay_src(gva+loff[l],lsz,y,&ly); u32 lw=w>>l, lh=h>>l; if(!lw) lw=1; if(!lh) lh=1;
@@ -919,6 +941,7 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
       u32 gobpx= rt0->f.bpp? 64u/rt0->f.bpp : 16u; if(!gobpx) gobpx=1;
       if(r && r->target==GL_TEXTURE_2D && (r->w==lw || (l>0 && r->w>=lw && (r->w<lw*2 || r->w<=gobpx))) && (r->h==lh || (l>0 && r->h>=lh && r->h<lh*2)) && r->f.ifmt==rt0->f.ifmt){ sig=(sig^(r->wgen+y*31+l*977+(ly>=0? 0x5000u : 0u)))*16777619u; sig=(sig^(u32)(uintptr_t)r)*16777619u; if(ly>=0) anyvol=1; } else all=0; }
     if(!all) break; maxl=(int)l; }
+  lay_sig_t+=plat_ns()-sigz0;
   static int laydbg=-1; if(laydbg<0) laydbg=getenv("SWR_LAYDBG")!=NULL;
   if(laydbg){ static int n; if(n<3){ n++; LOG("laydbg gva=%llx lsz=%llx bh=%u levels=%u maxl=%d\n",(unsigned long long)gva,(unsigned long long)lsz,bh,levels,maxl);
       for(u32 l=0;l<levels;l++) for(u32 y=0;y<d;y++){ u64 a=gva+(u64)y*lsz+loff[l]; Tex* r=tex_find_rt(a); LOG("  l%u c%u %llx -> %s %ux%u\n",l,y,(unsigned long long)a,r?"rt":"-",r?r->w:0,r?r->h:0); }
@@ -926,35 +949,51 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
   if(maxl<0) return NULL;   /* missing faces -> normal path */
   if(c->crop_gen!=sig){
     int col=!rt0->f.depth && !rt0->f.is_int;
-    for(int pass=0;pass<2;pass++){
+    for(int pass=0;pass<2 && !lay_over;pass++){
       if(pass) memset(c->lsig,0,sizeof c->lsig);
       for(int l=0;l<=maxl;l++){
         /* only the levels whose render targets changed: a downsample chain (Prime 4's 1024x512 bloom/exposure pyramid,
            11 levels) is drawn a level at a time and read between levels, so recopying every level each time was
            1+2+..+11 copies a chain, ~128 a frame, and the driver submitted its command stream for each one: 125 submits a
            frame in play against 4 without them, and the frames of 30-40 ms */
+        u32 ls_cur=0;
         { u32 ls=2166136261u; for(u32 y=0;y<d;y++){ int ly; Tex* r=lay_src(gva+loff[l],lsz,y,&ly); ls=(ls^(r->wgen+y*31+(ly>=0? 0x5000u : 0u)))*16777619u; ls=(ls^(u32)(uintptr_t)r)*16777619u; }
-          ls|=1; if(c->lsig[l]==ls) continue; c->lsig[l]=ls; }
+          ls|=1; if(c->lsig[l]==ls) continue; ls_cur=ls; }
+        /* build 26: the level is marked copied only once its copies are issued, and the frame budget is
+           checked around every level, so a stop leaves the rest pending for the next frame */
+        if(lay_budget_over()){ lay_over=1; break; }
+        u64 cpyz0=plat_ns();
         /* every layer of the level from one RT drawn with all layers (the probe blend's cube faces): one copy of all of
            them. A copy per face, all levels, for each blend was ~120 copies a frame, and the driver submitted its command
            stream for each one: 125 submits a frame in play against 4 without them, and the 30-40 ms frames */
         { int ly0; Tex* r0=lay_src(gva+loff[l],lsz,0,&ly0); int whole= ly0==0 && r0 && r0->vol && r0->vol->d>=d;
           for(u32 y=1;y<d && whole;y++){ int ly; Tex* r=lay_src(gva+loff[l],lsz,y,&ly); if(r!=r0 || ly!=(int)y) whole=0; }
           if(whole){ u32 cw=W0>>l, ch=H0>>l; if(!cw) cw=1; if(!ch) ch=1; u32 rw=SC(r0->w), rh=SC(r0->h); if(rw<cw) cw=rw; if(rh<ch) ch=rh;
-            p_cis(r0->vol->id,GL_TEXTURE_2D_ARRAY,0,0,0,0,c->id,target,l,0,0,0,(GLsizei)cw,(GLsizei)ch,(GLsizei)d); continue; } }
+            p_cis(r0->vol->id,GL_TEXTURE_2D_ARRAY,0,0,0,0,c->id,target,l,0,0,0,(GLsizei)cw,(GLsizei)ch,(GLsizei)d);
+            g_lay_copies++; g_lay_copy_tot++; c->lsig[l]=ls_cur; lay_cpy_t+=plat_ns()-cpyz0;
+            if(lay_budget_over()){ lay_over=1; break; }
+            continue; } }
+        int stopped=0;
         for(u32 y=0;y<d;y++){ int ly; Tex* r=lay_src(gva+loff[l],lsz,y,&ly);
           u32 cw=W0>>l, ch=H0>>l; if(!cw) cw=1; if(!ch) ch=1; u32 rw=SC(r->w), rh=SC(r->h); if(rw<cw) cw=rw; if(rh<ch) ch=rh;
           if(ly>=0) p_cis(r->vol->id,GL_TEXTURE_2D_ARRAY,0,0,0,ly,c->id,target,l,0,0,(GLint)y,(GLsizei)cw,(GLsizei)ch,1);
-          else lvl_copy(r->id,c->id,target,l,(int)y,(GLsizei)cw,(GLsizei)ch,col); } }
+          else lvl_copy(r->id,c->id,target,l,(int)y,(GLsizei)cw,(GLsizei)ch,col);
+          g_lay_copies++; g_lay_copy_tot++;
+          if(lay_budget_over()){ stopped=1; break; } }
+        lay_cpy_t+=plat_ns()-cpyz0;
+        if(stopped){ lay_over=1; break; }
+        c->lsig[l]=ls_cur; }
       /* sanity check the first few chains: center of level 1 must match its source RT. if the driver dropped the
          copy, switch to blits for good */
       static int nchk; if(pass || g_lvl_mode || !col || maxl<1 || anyvol || nchk>=6) break; nchk++;
       Tex* r1=tex_find_rt(gva+loff[1]); u32 cw=W0>>1, ch=H0>>1; u32 rw=SC(r1->w), rh=SC(r1->h); if(rw<cw) cw=rw; if(rh<ch) ch=rh; if(!cw||!ch) break;
       float a4[4]={0}, b4[4]={0}; GLint px=(GLint)cw/2, py=(GLint)ch/2;
-      lvl_read1(r1->id,GL_TEXTURE_2D,0,0,px,py,a4); lvl_read1(c->id,target,1,0,px,py,b4);
+      { u64 rz0=plat_ns(); lvl_read1(r1->id,GL_TEXTURE_2D,0,0,px,py,a4); lvl_read1(c->id,target,1,0,px,py,b4); lay_rd_t+=plat_ns()-rz0; }
       int same=1; for(int k=0;k<4;k++){ float e=a4[k]-b4[k]; if(e<0) e=-e; float m=a4[k]<0? -a4[k] : a4[k]; if(e>0.02f+0.02f*m) same=0; }
       if(same) break;
       g_lvl_mode=1; LOG("gpu: mip level copy check failed in game (%.3f %.3f %.3f -> %.3f %.3f %.3f): copies switched to blits\n",a4[0],a4[1],a4[2],b4[0],b4[1],b4[2]); }
+    if(lay_over){ g_lay_defer++; }   /* budget: the rest of this texture is finished on the next frame */
+    else { u64 genz0=plat_ns();
     /* mips the game didn't render itself: generate them from the last real one. SMO samples its env cubemaps
        at LOD 5 (diffuse) and roughness*5 (spec, RGBM); with only level 0 those get the sharp image. a box chain
        isn't the game's prefilter but it's way closer than nothing */
@@ -963,7 +1002,14 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
       lvl_gen(c->id,target,maxl,(int)levels,d,W0,H0); topl=(int)levels-1; mb_reset();
       static int said; if(said<8){ said++; LOG("gpu: %s %ux%u at %llx: %d of %u mips rendered by the game, the rest generated\n",target==GL_TEXTURE_CUBE_MAP? "cubemap":target==GL_TEXTURE_2D? "mip chain":"array",w,h,(unsigned long long)gva,maxl+1,levels); } }
     if((int)c->stable!=topl){ glBindTexture(target,c->id); glTexParameteri(target,GL_TEXTURE_MAX_LEVEL,topl); c->stable=(u32)topl; mb_reset(); }
-    c->crop_gen=sig; st_lay_copy++; }
+    lay_gen_t+=plat_ns()-genz0;
+    c->crop_gen=sig; st_lay_copy++; } }
+  { static int slow=-1; if(slow<0){ const char* e=getenv("SWR_LAY_SLOW_MS"); slow= e&&e[0]? atoi(e) : 50; if(slow<0) slow=0; }
+    u64 dt=plat_ns()-lay_z;
+    if(slow && dt>(u64)slow*1000000ull){ static int said; if(said<24){ said++;
+      LOG("gpu: layered %s %ux%u (%u layers, %u mips) at %llx slow: %.1f ms = sig %.1f + copies %.1f (%u issued, %u this frame) + mip generation %.1f + storage %.1f + readback %.1f%s\n",
+        target==GL_TEXTURE_CUBE_MAP? "cubemap":target==GL_TEXTURE_2D? "mip chain":"array",w,h,d,levels,(unsigned long long)gva,dt/1e6,
+        lay_sig_t/1e6,lay_cpy_t/1e6,g_lay_copies-lay_copies0,g_lay_copies,lay_gen_t/1e6,lay_crt_t/1e6,lay_rd_t/1e6, lay_over? " (frame budget stop, rest next frame)":""); } } }
   c->last_used=g_frame; rt0->last_used=g_frame; return c; }
 /* startup driver checks for the stuff the post-processing relies on. results go to the log as
    "gpu: driver check". each test writes a known color and reads it back */
@@ -3868,13 +3914,22 @@ static void shot8_poll(void){
 static void shot8_capture(GLuint tex, const float* xf, int tw, int th){
   shot8_poll();
   { static int tf; if(!tf){ tf= getenv("SWR_SHOT8_TEST")? 1 : -1; } if(tf>0 && ++tf==40) g_shot8_req=1; }   /* automated test hook */
-  if(!g_shot8_req || g_s8_sync) return;
+  if(!g_shot8_req) return;
+  { static u64 since; if(g_s8_sync){ u64 now=plat_ns(); if(!since) since=now;
+      if(now-since > 30000000000ull){ /* build 26: a fence that never signals used to swallow every later F8 */
+        LOG("F8 screenshot: the previous capture's fence never signalled, dropping it and trying this one\n");
+        p_s8ds(g_s8_sync); g_s8_sync=0; since=0; }
+      else return; } else since=0; }
   g_shot8_req=0;
+  LOG("F8 screenshot: capture requested\n");
   if(!p_s8map){ p_s8map=(PFNGLMAPBUFFERRANGEPROC)backend_gl_proc("glMapBufferRange"); p_s8unmap=(PFNGLUNMAPBUFFERPROC)backend_gl_proc("glUnmapBuffer");
     p_s8fs=(PFNGLFENCESYNCPROC)backend_gl_proc("glFenceSync"); p_s8cws=(PFNGLCLIENTWAITSYNCPROC)backend_gl_proc("glClientWaitSync"); p_s8ds=(PFNGLDELETESYNCPROC)backend_gl_proc("glDeleteSync"); }
   if(!p_s8map || !p_s8unmap || !p_s8fs || !p_s8cws || !p_s8ds){ WARN("F8 screenshot: the video driver lacks the required features\n"); return; }
   /* actual size of the shown content (visible part of the texture) */
-  int w=(int)(tw*fabsf(xf[2])+0.5f), h=(int)(th*fabsf(xf[3])+0.5f); if(w<16||h<16||w>8192||h>8192) return;
+  int w=(int)(tw*fabsf(xf[2])+0.5f), h=(int)(th*fabsf(xf[3])+0.5f);
+  if(w<16||h<16||w>8192||h>8192){ /* build 26: this used to drop the request silently */
+    static int said; if(said<6){ said++; WARN("F8 screenshot: picture size %dx%d (texture %dx%d, uv scale %.3f %.3f) is out of range, not captured\n",w,h,tw,th,xf[2],xf[3]); }
+    return; }
   if(w!=g_s8_w || h!=g_s8_h){
     if(g_s8_tex){ glDeleteTextures(1,&g_s8_tex); glDeleteFramebuffers(1,&g_s8_fbo); glDeleteBuffers(1,&g_s8_pbo); }
     glGenTextures(1,&g_s8_tex); glBindTexture(GL_TEXTURE_2D,g_s8_tex); glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8,w,h);
@@ -4820,6 +4875,7 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
             { static u64 l_c, l_u; static u64 l1,l2,l3,l4,l5,l6,l7,l8;
               LOG("texture time per frame: change checks %.2f, uploads %.2f | lookups %.2f (crops %.2f, layered %.2f, volumes %.2f), prefilter %.2f, rest %.2f, samplers %.2f, binds %.2f ms\n",(st_tchk_ns-l_c)/1e6/fr,(st_tupl_ns-l_u)/1e6/fr,
                 (st_tb_lookup-l1)/1e6/fr,(st_tb_crop-l5)/1e6/fr,(st_tb_lay-l6)/1e6/fr,(st_tb_vol-l7)/1e6/fr,(st_tb_pre-l8)/1e6/fr,(st_tb_rest-l2)/1e6/fr,(st_tb_samp-l3)/1e6/fr,(st_tb_bind-l4)/1e6/fr);
+              { static u32 l_calls, l_copies, l_defer; if(g_lay_calls!=l_calls || g_lay_defer!=l_defer) LOG("gpu: layered lookups %u, copies issued %u, %u deferred to the next frame by the budget since the last line (SWR_LAY_CAP=%s SWR_LAY_MS=%s)\n", g_lay_calls-l_calls, g_lay_copy_tot-l_copies, g_lay_defer-l_defer, getenv("SWR_LAY_CAP")?getenv("SWR_LAY_CAP"):"96", getenv("SWR_LAY_MS")?getenv("SWR_LAY_MS"):"250"); l_calls=g_lay_calls; l_copies=g_lay_copy_tot; l_defer=g_lay_defer; }
               l_c=st_tchk_ns; l_u=st_tupl_ns; l1=st_tb_lookup; l2=st_tb_rest; l3=st_tb_samp; l4=st_tb_bind; l5=st_tb_crop; l6=st_tb_lay; l7=st_tb_vol; l8=st_tb_pre; }
             LOG("per-frame profile: %llu draws | constants: %.1f KB copied, %llu reused | vertices/indices: %.1f KB checked, %.1f KB uploaded | textures: %.1f KB checked, %.1f KB uploaded | shaders via fast cache %llu/%llu | same fbo %llu, same textures %llu, same state %llu, ring waits %llu, merged instances %llu | compute: %llu GPU copies, %llu waits (%.1f ms) | texture lookups reused %.0f%%\n",
               (unsigned long long)((st_drawn-l_dr)/fr),(double)(st_cb_bytes-l_cbb)/1024.0/fr,(unsigned long long)((st_cb_skip-l_cbs)/fr),(double)(st_vb_hashed-l_vbh)/1024.0/fr,(double)(st_vb_up-l_vbu)/1024.0/fr,
