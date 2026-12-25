@@ -897,6 +897,8 @@ void kernel_dump_threads(void){
     LOG("  lr=%llx pc=%llx sp=%llx\n",(unsigned long long)t->cpu.x[30],(unsigned long long)t->cpu.pc,(unsigned long long)t->cpu.x[31]);
     if(k==0){ LOG("    regs:"); for(int r=19;r<29;r++) LOG(" x%d=%llx",r,(unsigned long long)t->cpu.x[r]); u64 a26=t->cpu.x[26];
       if(a26>=AS_BASE && a26<AS_SIZE && !(a26&3)){ MemBlock b; mem_query(a26,&b); if(b.state!=MS_FREE && b.state!=MS_INACCESSIBLE) LOG("  [x26]=%x",gr32(a26)); } LOG("\n"); }
+    if(k==0){ for(u32 q= t->svc_hist_n>6? t->svc_hist_n-6 : 0; q<t->svc_hist_n; q++){ typeof(&t->svc_hist[0]) h=&t->svc_hist[q%24];
+        LOG("    last svc %02x %llx %llx %llx %llx -> %x x%u lr=%llx\n",h->imm,(unsigned long long)h->a[0],(unsigned long long)h->a[1],(unsigned long long)h->a[2],(unsigned long long)h->a[3],h->res,h->n,(unsigned long long)h->lr); } }
     { u64 fp=t->cpu.x[29]; LOG("    stack:");
       for(int i=0;i<10 && fp>=AS_BASE && fp<AS_SIZE && !(fp&7);i++){ MemBlock b; mem_query(fp,&b); if(b.state==MS_FREE || b.state==MS_INACCESSIBLE) break;
         LOG(" %llx",(unsigned long long)gr64(fp+8)); fp=gr64(fp); }

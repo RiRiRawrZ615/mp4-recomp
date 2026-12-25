@@ -985,7 +985,15 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
         c->lsig[l]=ls_cur; }
       /* sanity check the first few chains: center of level 1 must match its source RT. if the driver dropped the
          copy, switch to blits for good */
-      static int nchk; if(pass || g_lvl_mode || !col || maxl<1 || anyvol || nchk>=6) break; nchk++;
+      static int nchk; if(pass || g_lvl_mode || !col || maxl<1 || anyvol || nchk>=6) break;
+      /* build 27: the check's two 1x1 glReadPixels serialize everything the frame queued behind them
+         (a mid-load check measured 179.8 ms of pure flush on 2026-12-24, named by the slow-call line); only
+         spend it on a quiet frame, when the queue is near empty and the flush is cheap.
+         SWR_LAY_CHECK=1: check every chain like builds 21-26, =0: never check */
+      { static int chkmode; if(!chkmode){ const char* ce=getenv("SWR_LAY_CHECK"); chkmode= ce&&ce[0]? atoi(ce)+1 : 3; }
+        if(chkmode==3 && g_lay_copies>8) break;
+        if(chkmode==1) break; }
+      nchk++;
       Tex* r1=tex_find_rt(gva+loff[1]); u32 cw=W0>>1, ch=H0>>1; u32 rw=SC(r1->w), rh=SC(r1->h); if(rw<cw) cw=rw; if(rh<ch) ch=rh; if(!cw||!ch) break;
       float a4[4]={0}, b4[4]={0}; GLint px=(GLint)cw/2, py=(GLint)ch/2;
       { u64 rz0=plat_ns(); lvl_read1(r1->id,GL_TEXTURE_2D,0,0,px,py,a4); lvl_read1(c->id,target,1,0,px,py,b4); lay_rd_t+=plat_ns()-rz0; }
@@ -1272,8 +1280,8 @@ static Tex* tex_from_tic_(u32* tic){
           if(hh!=t->hash){ t->hash=hh; t->dyn_refreshes++; tex_upload(t); t->stable=0;   /* build 11: count the refresh BEFORE the re-upload, so the family ppm dumps written during it carry the new generation (_r1_) beside the creation-time ones (_r0_) instead of overwriting them */
             static int rsaid; if(rsaid<12){ rsaid++; LOG("gpu: %sdynamic texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->atmo? "ATMO-FAMILY ":"",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } } }
         return t; }
-      /* Build 21 provisional settling: a compressed texture whose guest bytes were not final at upload (the CPU fills shared NVN memory after the port uploads it, no DMA mark) is re-checked with a full hash every 4 frames on its own budget until the bytes come back identical twice, then it graduates to the normal backoff below. This is the black-Samus case: the generic path backs off to sampled hashes exactly during the load burst. SWR_NO_PROVISIONAL=1: off */
-      if(t->frame_checked!=g_frame && t->prov && !t->slh && t->size>0 && t->size<=(8u<<20) && (i32)(g_frame-t->next_check)>=0 && !getenv_cached_prov()){
+      /* Build 21 provisional settling: a compressed texture whose guest bytes were not final at upload (the CPU fills shared NVN memory after the port uploads it, no DMA mark) is re-checked with a full hash every 4 frames on its own budget until the bytes come back identical twice, then it graduates to the normal backoff below. This is the black-Samus case: the generic path backs off to sampled hashes exactly during the load burst. SWR_NO_PROVISIONAL=1: off. Build 27: the cap went 8 MB -> 64 MB after the 2026-12-24 session: the black floor/wall/vine textures either settled "after 0 refresh(es)" or never entered the class at all above 8 MB, riding the blind sampled-hash backoff for the whole session */
+      if(t->frame_checked!=g_frame && t->prov && !t->slh && t->size>0 && t->size<=(64u<<20) && (i32)(g_frame-t->next_check)>=0 && !getenv_cached_prov()){
         static int prov_said; if(!prov_said){ prov_said=1; LOG("gpu: provisional compressed-texture settling active (SWR_NO_PROVISIONAL=1 disables)\n"); }
         if(g_prov_bud_frame!=g_frame){ g_prov_bud_frame=g_frame; g_prov_bud=32u<<20; }
         t->frame_checked=g_frame; t->next_check=g_frame+4;

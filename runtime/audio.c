@@ -329,7 +329,7 @@ static void aeffects_run(ARenderer*r,u32 mix){
       for(int c=0;c<nch;c++){int in=(signed char)q[c],out=(signed char)q[6+c];if(in<0||in>=24||out<0||out>=24)continue;
         float*src=r->samples+((size_t)mix*24+in)*AF,*dst=r->samples+((size_t)mix*24+out)*AF;if(dst!=src)memcpy(dst,src,AF*sizeof(float));io[c]=dst;}
       areverb(f->rv,io,nch,nch==6?3:-1);}
-    else{static u32 warned;if(f->type<32&&!(warned&(1u<<f->type))){warned|=1u<<f->type;LOG("audio: effect type %u is not modelled (mix %u)\n",f->type,mix);{char hx[100];u32 nn=0x20;for(u32 k=0;k<nn;k++)snprintf(hx+k*3,4,"%02x ",f->param[k]);hx[nn*3-1]=0;LOG("audio: effect type %u first %u param bytes: %s (enabled %u)\n",f->type,nn,hx,(u32)f->enabled);}}}}
+    else{static u32 warned;if(f->type<32&&!(warned&(1u<<f->type))){warned|=1u<<f->type;LOG("audio: effect type %u is not modelled (mix %u)\n",f->type,mix);{char hx[0xA0*3+1];u32 nn=0xA0;for(u32 k=0;k<nn;k++)snprintf(hx+k*3,4,"%02x ",f->param[k]);hx[nn*3-1]=0;LOG("audio: effect type %u full %u param bytes (mix %u, enabled %u):\n%s\n",f->type,nn,mix,(u32)f->enabled,hx);LOG("audio: effect type %u decode: in",f->type);for(int k2=0;k2<12;k2++)LOG(" %d",(signed char)f->param[k2]);LOG(" out@24");for(int k2=0;k2<12;k2++)LOG(" %d",(signed char)f->param[24+k2]);LOG(" u32@48=%u",au32(f->param+48));LOG(" floats@48");for(int k2=0;k2<4;k2++)LOG(" %.4f",af32(f->param+48+k2*4));LOG(" floats@64");for(int k2=0;k2<4;k2++)LOG(" %.4f",af32(f->param+64+k2*4));LOG("\n");}}}}
 }
 static void agroups(ARenderer*r,double*e){for(int g=0;g<4;g++)for(int c=0;c<6;c++){const float*x=r->samples+((size_t)24+g*6+c)*AF;for(int n=0;n<AF;n++)e[g]+=(double)x[n]*x[n];}}
 static void aeffects(ARenderer*r,u32 mix){
