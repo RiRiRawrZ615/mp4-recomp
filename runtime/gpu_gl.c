@@ -264,7 +264,7 @@ static GlFmt rt_format(u32 f){
 typedef struct Tex {
   u64 gva; u32 w, h, d, levels, target; u32 fkey; GlFmt f;
   u32 bl, bh, bd, pitch; u64 size;
-  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes; u8 atmo; u32 prov_stable; u8 prov; u32 prov_slow_n;
+  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes; u8 atmo; u32 prov_stable; u8 prov; u32 prov_slow_n, defer_n;
   GLuint pre; u32 pre_wgen, pre_w, pre_h; int pre_lv;   /* box-averaged copy for downsampling reads at a high resolution scale */
   struct Tex* next;
   u32 lsig[16];   /* layered_from_rts: each level's source signature at its last copy */
@@ -989,9 +989,12 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
       /* build 27: the check's two 1x1 glReadPixels serialize everything the frame queued behind them
          (a mid-load check measured 179.8 ms of pure flush on 2026-12-24, named by the slow-call line); only
          spend it on a quiet frame, when the queue is near empty and the flush is cheap.
+         Build 30: the FIRST chain always checks (bounds the safety net to one bounded hit per
+         session) so permanently-busy frames cannot starve the driver-copy net all session;
+         later chains stay quiet-only.
          SWR_LAY_CHECK=1: check every chain like builds 21-26, =0: never check */
       { static int chkmode; if(!chkmode){ const char* ce=getenv("SWR_LAY_CHECK"); chkmode= ce&&ce[0]? atoi(ce)+1 : 3; }
-        if(chkmode==3 && g_lay_copies>8) break;
+        if(chkmode==3 && g_lay_copies>8 && nchk>=1) break;
         if(chkmode==1) break; }
       nchk++;
       Tex* r1=tex_find_rt(gva+loff[1]); u32 cw=W0>>1, ch=H0>>1; u32 rw=SC(r1->w), rh=SC(r1->h); if(rw<cw) cw=rw; if(rh<ch) ch=rh; if(!cw||!ch) break;
@@ -1000,7 +1003,8 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
       int same=1; for(int k=0;k<4;k++){ float e=a4[k]-b4[k]; if(e<0) e=-e; float m=a4[k]<0? -a4[k] : a4[k]; if(e>0.02f+0.02f*m) same=0; }
       if(same) break;
       g_lvl_mode=1; LOG("gpu: mip level copy check failed in game (%.3f %.3f %.3f -> %.3f %.3f %.3f): copies switched to blits\n",a4[0],a4[1],a4[2],b4[0],b4[1],b4[2]); }
-    if(lay_over){ g_lay_defer++; }   /* budget: the rest of this texture is finished on the next frame */
+    if(lay_over){ g_lay_defer++; c->defer_n++;
+      if(c->defer_n<=3){ LOG("gpu: layered %ux%u at %llx deferred by the frame budget (resume next frame; defer #%u)\n",w,h,(unsigned long long)gva,c->defer_n); } }
     else { u64 genz0=plat_ns();
     /* mips the game didn't render itself: generate them from the last real one. SMO samples its env cubemaps
        at LOD 5 (diffuse) and roughness*5 (spec, RGBM); with only level 0 those get the sharp image. a box chain
@@ -1011,6 +1015,7 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
       static int said; if(said<8){ said++; LOG("gpu: %s %ux%u at %llx: %d of %u mips rendered by the game, the rest generated\n",target==GL_TEXTURE_CUBE_MAP? "cubemap":target==GL_TEXTURE_2D? "mip chain":"array",w,h,(unsigned long long)gva,maxl+1,levels); } }
     if((int)c->stable!=topl){ glBindTexture(target,c->id); glTexParameteri(target,GL_TEXTURE_MAX_LEVEL,topl); c->stable=(u32)topl; mb_reset(); }
     lay_gen_t+=plat_ns()-genz0;
+    if(c->defer_n){ static int rsaid; if(rsaid<6){ rsaid++; LOG("gpu: layered %ux%u at %llx resumed and completed after %u deferrals (MAX_LEVEL now %d)\n",w,h,(unsigned long long)gva,c->defer_n,(int)topl); } c->defer_n=0; }
     c->crop_gen=sig; st_lay_copy++; } }
   { static int slow=-1; if(slow<0){ const char* e=getenv("SWR_LAY_SLOW_MS"); slow= e&&e[0]? atoi(e) : 50; if(slow<0) slow=0; }
     u64 dt=plat_ns()-lay_z;
