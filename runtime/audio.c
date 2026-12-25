@@ -45,7 +45,28 @@ typedef struct {
   float pre[RV_PRE],line[4][RV_LINE],ap[2][RV_AP],lp[4],inlp;u32 pos;
   u8 key[0x48];float room,hf,inlp_c,refl,rev,dry,diff,g[4],damp[4];u32 refl_d,rev_d,len[4],ap_len[2];
 } AReverb;
-typedef struct {u8 type,enabled,is_new;u32 mix;u8 param[0xA0];AReverb*rv;} AEffect;
+/* build 28: audren effect types 3 (Delay) and 6 (BiquadFilter), modelled from the Ryujinx/Ryubing
+   reference (git.ryujinx.app/projects/Ryubing, src/Ryujinx.Audio/Renderer, read 2026-12-25):
+   DelayParameter/BiquadFilterEffectParameter2 layouts, DelayState/DelayLine/ProcessBiquadFilter
+   equations, Q14 fixed-point gains, the x64//64 headroom scaling, ProcessingOrder execution order.
+   EffectType enum (EffectType.cs): BufferMix=1 AuxiliaryBuffer=2 Delay=3 Reverb=4 Reverb3d=5
+   BiquadFilter=6 Limiter=7 CaptureBuffer=8 Compressor=9.
+   Kill switches: SWR_NO_EFFECT_DELAY=1 / SWR_NO_EFFECT_BIQ=1 */
+typedef struct { float* buf; u32 cur, last, cap; } ADLine;
+typedef struct {
+  ADLine ln[6]; float z[6]; float m[6][6];
+  float ing, fbg, outg, dryg, spread, lpamt, fbraw;
+  u16 ch, chmax, dmax, dtime; u32 rate; u8 inited, mono;
+} ADelaySt;
+typedef struct { float s0[6], s1[6]; } ABiqSt;
+static float q14(u32 v){ return (float)(i32)v / 16384.0f; }
+static void adline_free(ADLine*l){ if(l->buf){ free(l->buf); l->buf=NULL; } l->cur=l->last=l->cap=0; }
+static int adline_alloc(ADLine*l, u32 n){   /* n = SampleCountMax+1, as DelayLine's ctor */
+  if(l->buf && l->cap==n) return 1;
+  adline_free(l); l->buf=calloc(n,sizeof(float)); if(!l->buf) return 0; l->cap=n; return 1; }
+static float adline_read(ADLine*l){ return l->buf[l->cur]; }
+static void adline_update(ADLine*l, float v){ l->buf[l->cur++]=v; if(l->cur>=l->last) l->cur=0; }
+typedef struct {u8 type,enabled,is_new;u32 mix;u32 order;u64 phash;u8 param[0xA0];AReverb*rv;ADelaySt*dly;ABiqSt*biq;} AEffect;
 #define AE 32
 /* Splitters: a voice whose mix id is "none" sends each of its channels to the splitter's destinations instead,
    channel c to destinations c, c+channels, c+2*channels... Each destination names a mix and a volume per buffer of
@@ -247,7 +268,7 @@ static void aroutes(ARenderer*r,const u32*ih,const u8*input,u64 size){
   u64 off=64ull+ih[1]+ih[2];if(off+ih[4]>size)return;
   for(u32 i=0;i<ih[4]/0x70;i++){const u8*p=input+off+i*0x70;u32 id=au32(p);if(id<AR){memcpy(r->resources[id],p,0x70);r->resource_valid[id]=1;}}
   {u64 eo=off+ih[4]+(u64)ih[3];u32 n=ih[5]/0xC0;if(n>AE)n=AE;if(eo+(u64)n*0xC0<=size){r->effect_count=n;
-    for(u32 i=0;i<n;i++){const u8*e=input+eo+i*0xC0;AEffect*f=&r->effect[i];if(f->type!=e[0]||e[1]){if(f->rv)memset(f->rv,0,sizeof *f->rv);}
+    for(u32 i=0;i<n;i++){const u8*e=input+eo+i*0xC0;AEffect*f=&r->effect[i];u64 ph=1469598103934665603ull;for(u32 k=0;k<64;k++){ph^=e[0x20+k];ph*=1099511628211ull;}if(ph!=f->phash||f->type!=e[0]||e[1]){if(f->rv)memset(f->rv,0,sizeof *f->rv);if(f->dly){ADelaySt*D=f->dly;for(int k=0;k<6;k++)adline_free(&D->ln[k]);free(D);f->dly=NULL;}if(f->biq){free(f->biq);f->biq=NULL;}}f->phash=ph;f->order=au32(e+0x18);
       f->type=e[0];f->is_new=e[1];f->enabled=e[2];f->mix=au32(e+4);memcpy(f->param,e+0x20,0xA0);}}}
   {u64 so=off+ih[4]+(u64)ih[3]+ih[5];static int dumped;const char*dp=getenv("SWR_AUDIO_SPLIT_DUMP");
     if(dp&&dumped<60&&ih[9]>=0x20&&so+ih[9]<=size&&au32(input+so+4)){dumped++;FILE*f=fopen(dp,dumped==1?"wb":"ab");if(f){u32 n=ih[9];fwrite(&n,4,1,f);fwrite(input+so,1,n,f);fclose(f);}}}
@@ -321,15 +342,121 @@ static void areverb(AReverb*v,float*const*io,int nch,int lfe){
 }
 /* effects of one mix, run after its voices and child mixes are summed and before it is routed on. Only I3DL2 reverb
    is modelled; a disabled in-place effect is a bypass, as on the console */
+/* build 28: effects run in ProcessingOrder order (EffectInParameterVersion1.ProcessingOrder @0x18),
+   the order the console's command list uses. Type 3 (Delay) and 6 (BiquadFilter) are modelled per
+   the Ryujinx reference equations; everything else logs a type-aware decode of its param block. */
+static int aeff_kills(void){ static int v; if(!v){ v = (getenv("SWR_NO_EFFECT_DELAY")?1:0) | (getenv("SWR_NO_EFFECT_BIQ")?2:0); } return v; }
+static void adelay_setup(ADelaySt*D, const u8*p, int recre, u32 mix){
+  u16 ch=p[14]|((u16)p[15]<<8), chmax=p[12]|((u16)p[13]<<8);
+  u32 dmax=au32(p+16), dt=au32(p+20), rate=au32(p+24);
+  D->ing=q14(au32(p+28)); D->fbg=q14(au32(p+32)); D->outg=q14(au32(p+36));
+  D->dryg=q14(au32(p+40)); D->spread=q14(au32(p+44)); D->lpamt=q14(au32(p+48));
+  D->fbraw=D->fbg; D->ch=ch; D->chmax=chmax; D->dmax=dmax; D->dtime=dt; D->rate=rate;
+  D->mono=(ch==1);
+  if(ch!=1&&ch!=2&&ch!=4&&ch!=6) return;
+  float fbs=D->fbg*0.98f;                       /* DelayState.UpdateParameter */
+  float base=(1.0f-D->spread)*fbs;
+  float cross=(ch==4||ch==6)? D->spread*0.5f*fbs : D->spread*fbs;
+  for(int k=0;k<6;k++) for(int i=0;i<6;i++) D->m[k][i]=0;
+  if(ch==1){ D->m[0][0]=D->fbraw; }
+  else if(ch==2){ D->m[0][0]=D->m[1][1]=base; D->m[0][1]=D->m[1][0]=cross; }
+  else if(ch==4){ float R0[4]={base,cross,cross,0},R1[4]={cross,base,0,cross},R2[4]={cross,0,base,cross},R3[4]={0,cross,cross,base};
+    for(int i2=0;i2<4;i2++){D->m[0][i2]=R0[i2];D->m[1][i2]=R1[i2];D->m[2][i2]=R2[i2];D->m[3][i2]=R3[i2];} }
+  else { float R[6][6]={{base,0,cross,0,cross,0},{0,base,cross,0,0,cross},{cross,cross,base,0,0,0},
+                   {0,0,0,D->fbraw,0,0},{cross,0,0,0,base,cross},{0,cross,0,0,cross,base}};
+    for(int k=0;k<6;k++) for(int i=0;i<6;i++) D->m[k][i]=R[k][i]; }
+  if(!recre && D->inited && D->ch==ch && D->dmax==dmax && D->dtime==dt && D->rate==rate) return;   /* gains only, as UpdateParameter */
+  u32 khz=(u32)((i32)rate/16384)/1000;          /* FixedPointHelper.ToInt(SampleRate,14)/1000 */
+  u32 maxn=khz*dmax, cnt=khz*dt; if(cnt>maxn) cnt=maxn;   /* GetSampleCount = round(rate*time) */
+  for(int k=0;k<6;k++){
+    if(!adline_alloc(&D->ln[k], maxn+1)) return;
+    D->ln[k].cur=0; D->ln[k].last=cnt? cnt-1 : 0; D->z[k]=0; }
+  D->inited=1;
+  static int said; if(said<4){ said++; LOG("audio: effect type 3 (Delay) modelled on mix %u: %u ch, delay %u/%u ms, rate %u kHz, in %.3f fb %.3f out %.3f dry %.3f spread %.3f lp %.3f\n",
+    mix, (u32)ch, dt, dmax, khz, D->ing, D->fbg, D->outg, D->dryg, D->spread, D->lpamt); }
+}
 static void aeffects_run(ARenderer*r,u32 mix){
-  for(u32 i=0;i<r->effect_count;i++){AEffect*f=&r->effect[i];if(f->mix!=mix||!f->enabled)continue;
-    if(f->type==5){const u8*q=f->param;int nch=au32(q+0xE)&0xFFFF;if(nch<1||nch>6)continue;
+  u32 n=r->effect_count; if(n>AE)n=AE;
+  u32 ord[AE]; for(u32 i=0;i<n;i++) ord[i]=i;
+  for(u32 i=1;i<n;i++){ u32 k=ord[i], j=i;      /* stable sort by ProcessingOrder, then index */
+    while(j && r->effect[ord[j-1]].order > r->effect[k].order){ ord[j]=ord[j-1]; j--; } ord[j]=k; }
+  static float tmp[6][AF];
+  for(u32 ii=0;ii<n;ii++){ u32 i=ord[ii]; AEffect*f=&r->effect[i]; if(f->mix!=mix||!f->enabled)continue;
+    const u8*q=f->param;
+    if(f->type==5){int nch=au32(q+0xE)&0xFFFF;if(nch<1||nch>6)continue;
       if(!f->rv){f->rv=calloc(1,sizeof *f->rv);if(!f->rv)continue;}
       areverb_setup(f->rv,q);float*io[6]={0};
       for(int c=0;c<nch;c++){int in=(signed char)q[c],out=(signed char)q[6+c];if(in<0||in>=24||out<0||out>=24)continue;
         float*src=r->samples+((size_t)mix*24+in)*AF,*dst=r->samples+((size_t)mix*24+out)*AF;if(dst!=src)memcpy(dst,src,AF*sizeof(float));io[c]=dst;}
       areverb(f->rv,io,nch,nch==6?3:-1);}
-    else{static u32 warned;if(f->type<32&&!(warned&(1u<<f->type))){warned|=1u<<f->type;LOG("audio: effect type %u is not modelled (mix %u)\n",f->type,mix);{char hx[0xA0*3+1];u32 nn=0xA0;for(u32 k=0;k<nn;k++)snprintf(hx+k*3,4,"%02x ",f->param[k]);hx[nn*3-1]=0;LOG("audio: effect type %u full %u param bytes (mix %u, enabled %u):\n%s\n",f->type,nn,mix,(u32)f->enabled,hx);LOG("audio: effect type %u decode: in",f->type);for(int k2=0;k2<12;k2++)LOG(" %d",(signed char)f->param[k2]);LOG(" out@24");for(int k2=0;k2<12;k2++)LOG(" %d",(signed char)f->param[24+k2]);LOG(" u32@48=%u",au32(f->param+48));LOG(" floats@48");for(int k2=0;k2<4;k2++)LOG(" %.4f",af32(f->param+48+k2*4));LOG(" floats@64");for(int k2=0;k2<4;k2++)LOG(" %.4f",af32(f->param+64+k2*4));LOG("\n");}}}}
+    else if(f->type==3 && !(aeff_kills()&1)){
+      u16 ch=q[14]|((u16)q[15]<<8);
+      if(ch!=1&&ch!=2&&ch!=4&&ch!=6)continue;
+      if(!f->dly){ f->dly=calloc(1,sizeof *f->dly); if(!f->dly)continue; adelay_setup(f->dly,q,1,mix); }
+      else adelay_setup(f->dly,q,0,mix);
+      ADelaySt*D=f->dly; if(!D->inited)continue;
+      float*src[6],*dst[6],*out[6]; int same=1, bad=0;
+      for(int k=0;k<ch;k++){ int ik=(signed char)q[k], ok=(signed char)q[6+k];
+        if(ik<0||ik>=24||ok<0||ok>=24){ bad=1; break; }
+        src[k]=r->samples+((size_t)mix*24+ik)*AF; dst[k]=r->samples+((size_t)mix*24+ok)*AF;
+        if(src[k]!=dst[k]) same=0; }
+      if(bad) continue;   /* invalid channel map this block: skip the effect, as the console would fail the command */
+      if(!same){ for(int k=0;k<ch;k++){ memcpy(tmp[k],src[k],AF*sizeof(float)); src[k]=tmp[k]; out[k]=tmp[k]; } }
+      else { for(int k=0;k<ch;k++) out[k]=dst[k]; }
+      float lpfb=0.95f*D->lpamt, lpbase=1.0f-lpfb;
+      for(u32 s=0;s<AF;s++){
+        float in64[6],dl[6],tv[6];
+        for(int k=0;k<ch;k++){ in64[k]=src[k][s]*64.0f; dl[k]=adline_read(&D->ln[k]); }
+        for(int k=0;k<ch;k++){ float t=in64[k]*D->ing;
+          for(int j=0;j<ch;j++) t+=dl[j]*D->m[k][j]; tv[k]=t; }
+        for(int k=0;k<ch;k++){ float lp=lpfb*D->z[k]+tv[k]*lpbase; D->z[k]=lp; adline_update(&D->ln[k],lp); }
+        for(int k=0;k<ch;k++) out[k][s]=(in64[k]*D->dryg+dl[k]*D->outg)/64.0f; }
+      if(!same){ for(int k=0;k<ch;k++) memcpy(dst[k],out[k],AF*sizeof(float)); }
+      }
+    else if(f->type==6 && !(aeff_kills()&2)){
+      u8 ch=q[36];
+      if(ch!=1&&ch!=2&&ch!=4&&ch!=6)continue;
+      if(!f->biq){ f->biq=calloc(1,sizeof *f->biq); if(!f->biq)continue; }
+      ABiqSt*B=f->biq;
+      float n0=af32(q+16),n1=af32(q+20),n2=af32(q+24),d0=af32(q+28),d1=af32(q+32);
+      static int bsaid; if(!bsaid){ bsaid=1; LOG("audio: effect type 6 (BiquadFilter) modelled on mix %u: %u ch, b=(%.4f %.4f %.4f) a=(%.4f %.4f)\n",mix,(u32)ch,n0,n1,n2,d0,d1); }
+      int same=1;
+      for(int k=0;k<ch;k++){ int ik=(signed char)q[k], ok=(signed char)q[6+k];
+        if(ik<0||ik>=24||ok<0||ok>=24){ same=0; break; } }
+      for(int k=0;k<ch;k++){ int ik=(signed char)q[k], ok=(signed char)q[6+k];
+        if(ik<0||ik>=24||ok<0||ok>=24)continue;
+        float*src=r->samples+((size_t)mix*24+ik)*AF,*dst=r->samples+((size_t)mix*24+ok)*AF;
+        if(!same){ memcpy(tmp[k],src,AF*sizeof(float)); src=tmp[k]; }
+        if(src!=dst) memcpy(dst,src,AF*sizeof(float));
+        /* ProcessBiquadFilter: transposed DF-II, feedback stored pre-negated and ADDED */
+        for(u32 s=0;s<AF;s++){ float x=src[s];
+          float o=x*n0+B->s0[k];
+          B->s0[k]=x*n1+o*d0+B->s1[k];
+          B->s1[k]=x*n2+o*d1;
+          dst[s]=o; } }
+      }
+    else{static u32 warned;if(f->type<32&&!(warned&(1u<<f->type))){warned|=1u<<f->type;
+      LOG("audio: effect type %u is not modelled (mix %u)\n",f->type,mix);
+      {char hx[0xA0*3+1];u32 nn=0xA0;for(u32 k=0;k<nn;k++)snprintf(hx+k*3,4,"%02x ",f->param[k]);hx[nn*3-1]=0;
+       LOG("audio: effect type %u full %u param bytes (mix %u, enabled %u):\n%s\n",f->type,nn,mix,(u32)f->enabled,hx);}
+      if(f->type==1){ LOG("audio: t1 BufferMix: in");for(int k=0;k<8;k++)LOG(" %d",(signed char)q[k]);
+        LOG(" out");for(int k=0;k<8;k++)LOG(" %d",(signed char)q[24+k]);
+        LOG(" vols");for(int k=0;k<8;k++)LOG(" %.4f",af32(q+48+k*4)); LOG(" MixesCount=%u\n",au32(q+144)); }
+      else if(f->type==2){ LOG("audio: t2 AuxiliaryBuffer (CPU-DSP ring bridge): in");for(int k=0;k<8;k++)LOG(" %d",(signed char)q[k]);
+        LOG(" out");for(int k=0;k<8;k++)LOG(" %d",(signed char)q[24+k]);
+        LOG(" ch=%u rate=%u storage=%u chmax=%u sendInfo=%llx sendStore=%llx retInfo=%llx retStore=%llx mixBufSampleSize=%u totalSamples=%u mixBufSampleCount=%u\n",
+          au32(q+48),au32(q+52),au32(q+56),au32(q+60),(unsigned long long)au64(q+64),(unsigned long long)au64(q+72),(unsigned long long)au64(q+80),(unsigned long long)au64(q+88),
+          au32(q+96),au32(q+100),au32(q+104)); }
+      else if(f->type==3){ LOG("audio: t3 Delay (kill switch active): chmax=%u ch=%u dmax=%u dtime=%u rate=%u ing=%.4f fbg=%.4f outg=%.4f dryg=%.4f spread=%.4f lp=%.4f\n",
+          (u32)(q[12]|((u16)q[13]<<8)),(u32)(q[14]|((u16)q[15]<<8)),au32(q+16),au32(q+20),au32(q+24),q14(au32(q+28)),q14(au32(q+32)),q14(au32(q+36)),q14(au32(q+40)),q14(au32(q+44)),q14(au32(q+48))); }
+      else if(f->type==6){ LOG("audio: t6 BiquadFilter (kill switch active): b=(%.4f %.4f %.4f) a=(%.4f %.4f) ch=%u status=%u\n",
+          af32(q+16),af32(q+20),af32(q+24),af32(q+28),af32(q+32),(u32)q[36],(u32)q[37]); }
+      else if(f->type==7||f->type==9){ LOG("audio: t%u Limiter/Compressor not modelled; raw floats@16..31:",(u32)f->type);
+        for(int k=0;k<4;k++)LOG(" %.4f",af32(q+16+k*4)); LOG("\n"); }
+      else { LOG("audio: t%u decode: in",(u32)f->type);for(int k=0;k<12;k++)LOG(" %d",(signed char)q[k]);
+        LOG(" out@24");for(int k=0;k<12;k++)LOG(" %d",(signed char)q[24+k]);
+        LOG(" u32@48=%u floats@48",au32(q+48));for(int k=0;k<4;k++)LOG(" %.4f",af32(q+48+k*4));
+        LOG(" floats@64");for(int k=0;k<4;k++)LOG(" %.4f",af32(q+64+k*4)); LOG("\n"); } }}}
 }
 static void agroups(ARenderer*r,double*e){for(int g=0;g<4;g++)for(int c=0;c<6;c++){const float*x=r->samples+((size_t)24+g*6+c)*AF;for(int n=0;n<AF;n++)e[g]+=(double)x[n]*x[n];}}
 static void aeffects(ARenderer*r,u32 mix){
