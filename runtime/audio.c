@@ -31,7 +31,7 @@ typedef struct {
   ABuffer q[8];int nq;double position,played_fraction;u64 played;u32 consumed;
   u8 submitted[4],was_playing,format_warned; i16 h1[AC],h2[AC];
   float filter[AC][2][4];
-  u8 playing, starved; double step;   /* audio_headroom: playing this update, ran dry mid-block, its resampling step */
+  u8 playing, starved; double step; u32 park_t; u8 fade_n, stopping;   /* build 32: park tick, stop-fade bookkeeping */
 } AVoice;
 typedef struct {u8 valid,used;u32 count,dest;float volume,matrix[24][24];} AMix;
 /* I3DL2 reverb (effect type 5). A game can run one in place on buffers of its submix with a low dry gain: without it that
@@ -234,7 +234,7 @@ static u32 g_hot_tick; static int g_ramp_hold_on(void){ static int c=-1; if(c<0)
    level) through unheld. The old 55% gate held real attenuation and flickered it against the new level.
    SWR_RAMP_GATE=0.55: the old gate exactly. */
 static float g_ramp_gate(void){ static float c=-1; if(c<0){ const char*e=getenv("SWR_RAMP_GATE"); c=e&&e[0]?(float)atof(e):0.30f; } return c; }
-static float ramp_est_[AV], ramp_hold_[AV]; static int ramp_n_[AV];
+static float ramp_est_[AV], ramp_hold_[AV]; static int ramp_n_[AV]; static float ramp_prev_[AV];   /* build 32: prev ask per voice, for ladder-vs-fade discrimination */
 /* build 25: per-voice hot meter so the periodic audio line can NAME the loud voices
    (the 2026-12-19 right-channel-hot electrical SFX had no ID attached to it). */
 static float g_hot_v[AV]; static u32 g_hot_t[AV];   /* build 31: full id space (ids are au32(vi)&(AV-1), up to 4095; the old 256-slot array plus vi[0]-only reporting mislabeled the loud voices) */
@@ -243,20 +243,26 @@ static float g_hot_v[AV]; static u32 g_hot_t[AV];   /* build 31: full id space (
    what build 25's soft-knee master limiter is for; this is the extra guard on the voice path. SWR_NO_VOICE_CLAMP=1: off */
 static int g_vclamp_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_VOICE_CLAMP"); c=e&&e[0]? 1:0; } return c; }
 static int g_lim_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_MASTER_LIMIT"); c=e&&e[0]? 1:0; } return c; }
+static int g_stop_fade_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_STOP_FADE"); c=e&&e[0]? 1:0; } return c; }
 static void hot_note(u32 id, float a){ if(id<AV){ if(a>g_hot_v[id]) g_hot_v[id]=a; g_hot_t[id]=g_hot_tick; } }
 static float vol_ramp_hold(u32 id,float ask){
   if(!g_ramp_hold_on()) return ask;
   float est=ramp_est_[id];
+  static int ht=-1; if(ht<0){ const char*e=getenv("SWR_RAMP_HOLD_TICKS"); ht=e&&e[0]?atoi(e):8; if(ht<=0)ht=24; }   /* build 32: hold cap 24->8 ticks (40 ms): a real fade lingers at most that long now */
   if(ramp_n_[id]){
-    if(ask>=est*0.98f||ramp_n_[id]>24){ ramp_n_[id]=0; if(ask>est*0.6f) est=ask; }
+    if(ask<ramp_hold_[id]*0.92f){ ramp_n_[id]=0; }   /* build 32: ask keeps DECREASING under the hold = a real fade, not the input ladder: release at once */
+    else if(ask>=est*0.98f||ramp_n_[id]>ht){ ramp_n_[id]=0; if(ask>est*0.6f) est=ask; }
     else return ramp_hold_[id];
-  } else if(ask<est*g_ramp_gate()&&ask>est*0.05f&&est>1e-4f){
+  } else if(ask<est*g_ramp_gate()&&ask>est*0.05f&&est>1e-4f&&ramp_prev_[id]>=est*0.85f){
+    /* build 32: arm only on a one-step drop from a STABLE level (the input-ladder signature: est, then est/6 in one
+       tick, then climb). A gradual fade never has prev >= 0.85*est right before dropping below the gate, so menu
+       stings and cut sounds fade instead of being held loud for the hold window. */
     ramp_hold_[id]=est; ramp_n_[id]=1;
-    { static u64 lt; u64 nw=plat_ns(); if(nw-lt>5000000000ull){ lt=nw; LOG("audio: ramp hold: voice %u held at %.2f over an ask of %.2f (gate %.2f, SWR_RAMP_GATE=0.55 for the old gate)\n",id,est,ask,g_ramp_gate()); } }
+    { static u64 lt; u64 nw=plat_ns(); if(nw-lt>5000000000ull){ lt=nw; LOG("audio: ramp hold: voice %u held at %.2f over an ask of %.2f (gate %.2f, cap %d ticks, SWR_RAMP_GATE=0.55 for the old gate)\n",id,est,ask,g_ramp_gate(),ht); } }
     return est;
   }
   if(ask>=est*0.6f) est=ask;   /* no absolute floor: track whatever level this voice sits at */
-  ramp_est_[id]=est;
+  ramp_est_[id]=est; ramp_prev_[id]=ask;
   return ask;
 }
 static void acapture(const i16*pcm){
@@ -557,9 +563,21 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
           if(b.pcm&&v->starved){g_audio_gaps++;v->starved=0;}   /* it had run dry and the game kept going: a real gap */
           if(b.pcm&&v->nq<8)v->q[v->nq++]=b;else{free(b.pcm);v->consumed++;if(!v->format_warned){v->format_warned=1;WARN("audio: voice %u buffer rejected, format=%u channels=%u start=%d end=%d bytes=%llu\n",id,vi[0xB],au32(vi+0x18),ai32(wb+0x10),ai32(wb+0x14),(unsigned long long)au64(wb+8));}}}}
       for(u8 n=vi[0x159];n&&v->nq;n--){apop(v);v->position=0;}
-      if(play==1&&v->was_playing){atrace_voice("stop",id,v,vi,NULL);aclear(v,1);memset(v->filter,0,sizeof v->filter);}
-      v->was_playing=play!=1; v->playing= play==0||(play==2&&g_play2_hold());
-      if((play==0||(play==2&&g_play2_hold()))&&v->nq&&o->u[3]==0&&!g_audio_status_only){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20);volume=vol_ramp_hold(id,volume);if(!g_vclamp_off() && volume>1.0f){ volume=1.0f; g_voice_clamped++; }if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
+      if(play==1&&v->was_playing){atrace_voice("stop",id,v,vi,NULL);
+        if(g_stop_fade_off()||!v->nq){aclear(v,1);memset(v->filter,0,sizeof v->filter);}
+        else { v->stopping=1; v->fade_n=6; }   /* build 32: fade the stop out over ~30 ms instead of cutting (dread-ref StopSound fades over fade_time); SWR_NO_STOP_FADE=1: the old cut */ }
+      v->was_playing=play!=1;
+      {   /* build 32: state 2 is officially Pause (dread-ref port/runtime/include/nn/audio.h: PlayState {Play=0,Stop=1,Pause=2}).
+             The Dec-19 keep-mixing gate fixed 5-65 ms input parks but let a voice parked across a whole menu keep playing
+             (RiRi: sounds outlive menus). Mix through a park only up to SWR_PARK_MAX ticks (default 40 = 200 ms); past that
+             stay queued and silent. SWR_PARK_MAX=0 or SWR_AUDIO_PLAY2=0: the old infinite hold. */
+        static int pmax=-1; if(pmax<0){ const char*e=getenv("SWR_PARK_MAX"); pmax=e&&e[0]?atoi(e):40; }
+        if(play==2){ if(!v->park_t) v->park_t=r->ticks;
+          v->playing= (!pmax || (r->ticks-(u32)v->park_t)<=(u32)pmax) && g_play2_hold();
+          if(!v->playing){ static u32 psaid; if(psaid<6){ psaid++; LOG("audio: voice %u paused %u ticks (> %u): mixing stopped while parked, queue kept (SWR_PARK_MAX=0: old infinite hold)\n",id,(u32)(r->ticks-v->park_t),pmax); } } }
+        else { v->park_t=0; v->playing= play==0||(play==1&&v->stopping); }
+        if(v->stopping){ if(v->fade_n) v->fade_n--; else { v->stopping=0; aclear(v,1); memset(v->filter,0,sizeof v->filter); } } }
+      if(((play==0||(play==2&&g_play2_hold()))||v->stopping)&&v->nq&&o->u[3]==0&&!g_audio_status_only){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20);volume=vol_ramp_hold(id,volume);if(!g_vclamp_off() && volume>1.0f){ volume=1.0f; g_voice_clamped++; }if(v->stopping) volume*=(float)(v->fade_n+1)/7.0f;   /* build 32: stop-fade ramp */if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
         double step=(double)rate*pitch/48000.0;v->step=step;u32 mix=au32(vi+0x58),spl=au32(vi+0x5C);
         const ASplit*st= mix>=AM&&spl<ASI&&r->split[spl].count? &r->split[spl] : NULL;   /* routed through a splitter */
         if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
