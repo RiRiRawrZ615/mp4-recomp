@@ -3148,7 +3148,9 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
       static int said; if(said<4){ said++; LOG("gpu: shader %016llx slot %d: bindless handle resolves to an empty TIC (per-light index not known here): reads white\n",(unsigned long long)s->hash,i); } }
     else if(!t && null_tex(want)){ GLuint z=null_tex(want); if(mb) tids[i]=z; else glBindTexture(want,z); st_tex_null++; }
     else { if(!mb) glBindTexture(want,0); if(!t) st_tex_null++; else { st_tex_mismatch++;
-        static int said; if(said<6){ said++; LOG("gpu: texture %ux%ux%u TIC type %u does not match the shader sampler (wants %x, has %x)\n",t->w,t->h,t->d,(tic[4]>>23)&0xF,want,t->target); } } }
+        { static u64 mseen[64]; static int nm; u64 key=(unsigned long long)s->hash*31+(unsigned long long)i*7+(unsigned long long)want+(unsigned long long)t->w*131+(unsigned long long)t->h*17+(unsigned long long)t->d;
+          int mi=0; for(;mi<nm;mi++) if(mseen[mi]==key) break;
+          if(mi==nm && nm<64){ mseen[nm++]=key; LOG("gpu: texture %ux%ux%u TIC type %u does not match the shader sampler (wants %x, has %x): shader %016llx slot %d (deduped per shader+slot+shape, 64 cap; build 34: this was burning a 6-line cap on the first six, the cutscene flicker's real culprits stayed unnamed)\n",t->w,t->h,t->d,(tic[4]>>23)&0xF,want,t->target,(unsigned long long)s->hash,i); } } } }
     /* sRGB storage read through a non-sRGB TIC returns raw values on hw */
     /* sRGB storage read through a non-sRGB TIC returns raw values on hw. in GL the sampler's SRGB_DECODE wins
        over the texture's, so it's a sampler flag (tsc[7] bit 31) */
