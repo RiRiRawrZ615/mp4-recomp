@@ -31,7 +31,7 @@ typedef struct {
   ABuffer q[8];int nq;double position,played_fraction;u64 played;u32 consumed;
   u8 submitted[4],was_playing,format_warned; i16 h1[AC],h2[AC];
   float filter[AC][2][4];
-  u8 playing, starved; double step; u32 park_t; u8 fade_n, stopping;   /* build 32: park tick, stop-fade bookkeeping */
+  u8 playing, starved; double step; u32 park_t; u8 fade_n, stopping; float vol_prev;   /* build 32: park tick, stop-fade bookkeeping; build 33: last applied volume, the envelope start */
 } AVoice;
 typedef struct {u8 valid,used;u32 count,dest;float volume,matrix[24][24];} AMix;
 /* I3DL2 reverb (effect type 5). A game can run one in place on buffers of its submix with a low dry gain: without it that
@@ -244,6 +244,7 @@ static float g_hot_v[AV]; static u32 g_hot_t[AV];   /* build 31: full id space (
 static int g_vclamp_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_VOICE_CLAMP"); c=e&&e[0]? 1:0; } return c; }
 static int g_lim_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_MASTER_LIMIT"); c=e&&e[0]? 1:0; } return c; }
 static int g_stop_fade_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_STOP_FADE"); c=e&&e[0]? 1:0; } return c; }
+static int g_vol_ramp_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_VOL_RAMP"); c=e&&e[0]? 1:0; } return c; }   /* build 33: yuzu MixRamp/VolumeRamp per-sample envelope; =1 restores per-block steps */
 static void hot_note(u32 id, float a){ if(id<AV){ if(a>g_hot_v[id]) g_hot_v[id]=a; g_hot_t[id]=g_hot_tick; } }
 static float vol_ramp_hold(u32 id,float ask){
   if(!g_ramp_hold_on()) return ask;
@@ -577,13 +578,16 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
           if(!v->playing){ static u32 psaid; if(psaid<6){ psaid++; LOG("audio: voice %u paused %u ticks (> %u): mixing stopped while parked, queue kept (SWR_PARK_MAX=0: old infinite hold)\n",id,(u32)(r->ticks-v->park_t),pmax); } } }
         else { v->park_t=0; v->playing= play==0||(play==1&&v->stopping); }
         if(v->stopping){ if(v->fade_n) v->fade_n--; else { v->stopping=0; aclear(v,1); memset(v->filter,0,sizeof v->filter); } } }
-      if(((play==0||(play==2&&g_play2_hold()))||v->stopping)&&v->nq&&o->u[3]==0&&!g_audio_status_only){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20);volume=vol_ramp_hold(id,volume);if(!g_vclamp_off() && volume>1.0f){ volume=1.0f; g_voice_clamped++; }if(v->stopping) volume*=(float)(v->fade_n+1)/7.0f;   /* build 32: stop-fade ramp */if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
+      if(((play==0||(play==2&&g_play2_hold()))||v->stopping)&&v->nq&&o->u[3]==0&&!g_audio_status_only){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20);volume=vol_ramp_hold(id,volume);if(!g_vclamp_off() && volume>1.0f){ volume=1.0f; g_voice_clamped++; }if(v->stopping) volume*=(float)(v->fade_n+1)/7.0f;   /* build 32: stop-fade ramp */
+      float v0=v->vol_prev, dv=volume-v0; if(g_vol_ramp_off()){ v0=volume; dv=0; }
+      { static int vrsaid; if(!vrsaid && !g_vol_ramp_off()){ vrsaid=1; LOG("audio: voice volume ramp active: each block's samples get a linear envelope from the last applied volume to this block's (yuzu MixRampCommand semantics; SWR_NO_VOL_RAMP=1: steps)\n"); } }
+      v->vol_prev=volume;if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
         double step=(double)rate*pitch/48000.0;v->step=step;u32 mix=au32(vi+0x58),spl=au32(vi+0x5C);
         const ASplit*st= mix>=AM&&spl<ASI&&r->split[spl].count? &r->split[spl] : NULL;   /* routed through a splitter */
         if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
         if(!r->logged_voice){r->logged_voice=1;LOG("audio: first voice %u, format %u, %u channels, %u Hz, volume %.3f, mix %u, %u buffers\n",id,vi[0xB],au32(vi+0x18),rate,volume,mix,v->nq);}
         int n=0;for(;n<AF&&v->nq;n++){ABuffer*b=&v->q[0];u32 at=(u32)v->position;if(at>=b->frames)at=b->frames-1;u32 next=at+1;if(next>=b->frames)next=b->loop?0:at;float fraction=(float)(v->position-at);
-          for(u32 ch=0;ch<b->channels;ch++){float value=b->pcm[at*b->channels+ch]+(b->pcm[next*b->channels+ch]-b->pcm[at*b->channels+ch])*fraction;value=abiquad(v,vi,ch,value)*volume; hot_note(id, value<0?-value:value);   /* build 31: the real voice id (was vi[0], the low byte only, plus a dead hot_note(0,0) call) */
+          for(u32 ch=0;ch<b->channels;ch++){float value=b->pcm[at*b->channels+ch]+(b->pcm[next*b->channels+ch]-b->pcm[at*b->channels+ch])*fraction;float vv=dv? v0+dv*((float)n+0.5f)/AF : volume;value=abiquad(v,vi,ch,value)*vv;   /* build 33: per-sample envelope */ hot_note(id, value<0?-value:value);   /* build 31: the real voice id (was vi[0], the low byte only, plus a dead hot_note(0,0) call) */
             if(st){for(u32 k=ch;k<st->count;k+=b->channels){if(st->ids[k]>=ASD)continue;const ADest*d=&r->dest[st->ids[k]];if(!d->used||d->mix>=AM||!r->mix[d->mix].valid)continue;
                 u32 dc=r->mix[d->mix].count>24?24:r->mix[d->mix].count;for(u32 dst=0;dst<dc;dst++){float gain=d->volume[dst];if(gain)r->samples[((size_t)d->mix*24+dst)*AF+n]+=value*gain;}}
               continue;}
