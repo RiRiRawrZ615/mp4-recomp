@@ -489,6 +489,16 @@ static int mem_nonzero(const u8* p, u64 n){ u64 i=0;
   return 0; }
 static u64 st_zero3d_skip, st_zero3d_bytes;
 static int tex_atmo(const Tex* t){ return t->atmo; }   /* build 10: the flag tex_create sets (covers CPU, compute and driver decode modes) */
+/* build 31 (Sol Valley sky-cube evidence, 2026-12-26 session log): the atmo cube at 58f3d3200 uploaded all-8-levels
+   BLACK at t=104, was bound as the sky (cube-bind tsc lines, frames 7509-9069 ~ t=130-157) while the GPU still held
+   the black upload, and the game's real data arrived only with a full RE-CREATE of the same address at t=763/894
+   (fmt 24955, mean byte 141.17 max 255). The dyn-refresh never fired because the game never wrote the LIVE texture:
+   it freed and re-created it. These markers name every cube that decodes black at upload and report when the same
+   address later comes back with content, so an F5 session can correlate the exact sky-broken moment with the black
+   window. Capped at 16 addresses, no behavior change, CPU-decoded path only. */
+typedef struct { u64 gva; u8 said; } ABlackCube;
+static ABlackCube g_blackcube[16]; static int g_nblackcube;
+static int g_blackcube_find(u64 gva){ for(int i=0;i<g_nblackcube;i++) if(g_blackcube[i].gva==gva) return i; return -1; }
 static void tex_upload_(Tex* t);
 static void tex_upload(Tex* t){ u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
 static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t->size; u64 upload_start=plat_ns(), upload_read_ns=0, upload_unpack_ns=0, upload_decode_ns=0, upload_driver_ns=0, upload_stage;
@@ -569,6 +579,10 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       if(tex_atmo(t) && dec){ static int fml, fmd; u64 sr=0,sg=0,sb=0,sa=0, n=(u64)lw*lh*ld;   /* build 9: what the family's decoded pixels actually look like, per level; build 13: && dec - the flag now covers driver-path BPTC textures too, and dec only exists for CPU-decoded ones: build 12 ran this block with dec=NULL on the first multi-level BPTC upload (the atmosphere cube) and crashed the session (signal 11 at tex_upload_+0x1240) */
         for(u64 k=0;k<n;k++){ sr+=dec[k*4]; sg+=dec[k*4+1]; sb+=dec[k*4+2]; sa+=dec[k*4+3]; }
         if(fml<80){ fml++; LOG("gpu: atmo-family decode %ux%u L%u of %u at %llx %s: mean rgb %.1f %.1f %.1f a %.1f\n", lw,lh,l,t->levels,(unsigned long long)t->gva,t->target==GL_TEXTURE_CUBE_MAP? "cube":"2d", n? (double)sr/n:0.0, n? (double)sg/n:0.0, n? (double)sb/n:0.0, n? (double)sa/n:0.0); }
+        if(t->target==GL_TEXTURE_CUBE_MAP && l==0 && layer==0){ int bi=g_blackcube_find(t->gva);   /* build 31: sky-cube black tracking */
+          if(sr==0 && sg==0 && sb==0){ if(bi<0 && g_nblackcube<16){ g_blackcube[g_nblackcube].gva=t->gva; g_blackcube[g_nblackcube].said=0; bi=g_nblackcube++; }
+            if(bi>=0 && !g_blackcube[bi].said){ g_blackcube[bi].said=1; LOG("gpu: SKY-CUBE-BLACK at %llx: %ux%u x%u levels decoded all-black (rgb 0,0,0) at upload; a session on 2026-12-26 bound such a cube as the sky while black and real data arrived only with a re-create; if this address is filled or re-created later, SKY-CUBE-REFILLED/FILLED will name it\n",(unsigned long long)t->gva,t->w,t->h,t->levels); } }
+          else if(bi>=0 && g_blackcube[bi].said==1){ g_blackcube[bi].said=2; LOG("gpu: SKY-CUBE-REFILLED at %llx: previously uploaded all-black, this upload decodes to mean rgb %.1f %.1f %.1f = the game filled the LIVE texture and a refresh caught it\n",(unsigned long long)t->gva,n? (double)sr/n:0.0,n? (double)sg/n:0.0,n? (double)sb/n:0.0); } }
         if((l==0 || l==t->levels-1) && fmd<48){ fmd++; char pth[96]; snprintf(pth,sizeof pth,"texfam_%llx_r%u_l%u.ppm",(unsigned long long)t->gva,t->dyn_refreshes,l);   /* build 11: the refresh generation is in the name, so pre- and post-refresh pixels of a family texture coexist and can be diffed: post-refresh still magenta = decode/layout branch, post-refresh sane but veil on screen = shader/CB branch */
           FILE* fo=fopen(pth,"wb"); if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); for(u64 k=0;k<n;k++) fwrite(dec+k*4,1,3,fo); fclose(fo); } } }
       else if(f->dec){ for(u32 z=0;z<ld;z++){ u32* o=(u32*)dec+(u64)z*lw*lh; const u8* sl=lin+(u64)z*rowb*th;
@@ -1341,6 +1355,8 @@ static Tex* tex_from_tic_(u32* tic){
   if(t->levels>1 && sz>0 && sz<=(8ull<<20)){ static int msaid, mfaid; int* mc= atmo_fam? &mfaid : &msaid; if(*mc<(atmo_fam? 200:40)){ (*mc)++;
     u64 sum=0, mx=0, n=0, cap=sz<(1ull<<21)? sz : (1ull<<21);
     for(u64 o=0;o<cap;o+=4096){ u8 b[64]; gmem_read(gva+o,b,64); for(int i=0;i<64;i++){ sum+=b[i]; n++; if(b[i]>mx) mx=b[i]; } }
+    { int bi=g_blackcube_find(gva); if(bi>=0 && g_blackcube[bi].said<2 && n && (double)sum/(double)n>0.5){ g_blackcube[bi].said=2;   /* build 31: the re-create case */
+        LOG("gpu: SKY-CUBE-FILLED at %llx: this address was marked SKY-CUBE-BLACK at an earlier upload and the bytes sampled at THIS creation average %.2f (max %llu) = the game re-created it with real content; correlate with the moment the sky was bound\n",(unsigned long long)gva,(double)sum/(double)n,(unsigned long long)mx); } }
     LOG("gpu: multi-level texture %ux%u levels=%u fmt=%x at %llx: %llu bytes sampled at creation, mean byte %.2f max %llu\n",
         w,h,levels,tic[0]&0x7FFFF,(unsigned long long)gva,(unsigned long long)n,n? (double)sum/(double)n : 0.0,(unsigned long long)mx); } }
   t->video_gen=video_surface_generation(gmem_ptr(gva,1),sz);

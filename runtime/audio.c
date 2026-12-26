@@ -66,7 +66,7 @@ static int adline_alloc(ADLine*l, u32 n){   /* n = SampleCountMax+1, as DelayLin
   adline_free(l); l->buf=calloc(n,sizeof(float)); if(!l->buf) return 0; l->cap=n; return 1; }
 static float adline_read(ADLine*l){ return l->buf[l->cur]; }
 static void adline_update(ADLine*l, float v){ l->buf[l->cur++]=v; if(l->cur>=l->last) l->cur=0; }
-typedef struct {u8 type,enabled,is_new;u32 mix;u32 order;u64 phash;u8 param[0xA0];AReverb*rv;ADelaySt*dly;ABiqSt*biq;} AEffect;
+typedef struct {u8 type,enabled,is_new;u8 rvlog;u32 mix;u32 order;u64 phash;u8 param[0xA0];AReverb*rv;ADelaySt*dly;ABiqSt*biq;} AEffect;   /* build 31: rvlog = the type-5 reverb activation line was printed for this slot */
 #define AE 32
 /* Splitters: a voice whose mix id is "none" sends each of its channels to the splitter's destinations instead,
    channel c to destinations c, c+channels, c+2*channels... Each destination names a mix and a volume per buffer of
@@ -237,13 +237,13 @@ static float g_ramp_gate(void){ static float c=-1; if(c<0){ const char*e=getenv(
 static float ramp_est_[AV], ramp_hold_[AV]; static int ramp_n_[AV];
 /* build 25: per-voice hot meter so the periodic audio line can NAME the loud voices
    (the 2026-12-19 right-channel-hot electrical SFX had no ID attached to it). */
-static float g_hot_v[256]; static u32 g_hot_t[256];
+static float g_hot_v[AV]; static u32 g_hot_t[AV];   /* build 31: full id space (ids are au32(vi)&(AV-1), up to 4095; the old 256-slot array plus vi[0]-only reporting mislabeled the loud voices) */
 /* build 26 (RiRi 2026-12-23: "limit those to be impossible to go past 1"): a voice's own volume is capped at 1.0.
    Not sufficient alone (the 1.46-1.58 readings were post-downmix channel SUMS of voices each under 1.0), which is
    what build 25's soft-knee master limiter is for; this is the extra guard on the voice path. SWR_NO_VOICE_CLAMP=1: off */
 static int g_vclamp_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_VOICE_CLAMP"); c=e&&e[0]? 1:0; } return c; }
 static int g_lim_off(void){ static int c=-1; if(c<0){ const char* e=getenv("SWR_NO_MASTER_LIMIT"); c=e&&e[0]? 1:0; } return c; }
-static void hot_note(u32 id, float a){ if(id<256){ if(a>g_hot_v[id]) g_hot_v[id]=a; g_hot_t[id]=g_hot_tick; } }
+static void hot_note(u32 id, float a){ if(id<AV){ if(a>g_hot_v[id]) g_hot_v[id]=a; g_hot_t[id]=g_hot_tick; } }
 static float vol_ramp_hold(u32 id,float ask){
   if(!g_ramp_hold_on()) return ask;
   float est=ramp_est_[id];
@@ -268,7 +268,7 @@ static void aroutes(ARenderer*r,const u32*ih,const u8*input,u64 size){
   u64 off=64ull+ih[1]+ih[2];if(off+ih[4]>size)return;
   for(u32 i=0;i<ih[4]/0x70;i++){const u8*p=input+off+i*0x70;u32 id=au32(p);if(id<AR){memcpy(r->resources[id],p,0x70);r->resource_valid[id]=1;}}
   {u64 eo=off+ih[4]+(u64)ih[3];u32 n=ih[5]/0xC0;if(n>AE)n=AE;if(eo+(u64)n*0xC0<=size){r->effect_count=n;
-    for(u32 i=0;i<n;i++){const u8*e=input+eo+i*0xC0;AEffect*f=&r->effect[i];u64 ph=1469598103934665603ull;for(u32 k=0;k<64;k++){ph^=e[0x20+k];ph*=1099511628211ull;}if(ph!=f->phash||f->type!=e[0]||e[1]){if(f->rv)memset(f->rv,0,sizeof *f->rv);if(f->dly){ADelaySt*D=f->dly;for(int k=0;k<6;k++)adline_free(&D->ln[k]);free(D);f->dly=NULL;}if(f->biq){free(f->biq);f->biq=NULL;}}f->phash=ph;f->order=au32(e+0x18);
+    for(u32 i=0;i<n;i++){const u8*e=input+eo+i*0xC0;AEffect*f=&r->effect[i];u64 ph=1469598103934665603ull;for(u32 k=0;k<64;k++){ph^=e[0x20+k];ph*=1099511628211ull;}if(ph!=f->phash||f->type!=e[0]||e[1]){f->rvlog=0;if(f->rv)memset(f->rv,0,sizeof *f->rv);if(f->dly){ADelaySt*D=f->dly;for(int k=0;k<6;k++)adline_free(&D->ln[k]);free(D);f->dly=NULL;}if(f->biq){free(f->biq);f->biq=NULL;}}f->phash=ph;f->order=au32(e+0x18);
       f->type=e[0];f->is_new=e[1];f->enabled=e[2];f->mix=au32(e+4);memcpy(f->param,e+0x20,0xA0);}}}
   {u64 so=off+ih[4]+(u64)ih[3]+ih[5];static int dumped;const char*dp=getenv("SWR_AUDIO_SPLIT_DUMP");
     if(dp&&dumped<60&&ih[9]>=0x20&&so+ih[9]<=size&&au32(input+so+4)){dumped++;FILE*f=fopen(dp,dumped==1?"wb":"ab");if(f){u32 n=ih[9];fwrite(&n,4,1,f);fwrite(input+so,1,n,f);fclose(f);}}}
@@ -383,9 +383,11 @@ static void aeffects_run(ARenderer*r,u32 mix){
   static float tmp[6][AF];
   for(u32 ii=0;ii<n;ii++){ u32 i=ord[ii]; AEffect*f=&r->effect[i]; if(f->mix!=mix||!f->enabled)continue;
     const u8*q=f->param;
-    if(f->type==5){int nch=au32(q+0xE)&0xFFFF;if(nch<1||nch>6)continue;
+    if(f->type==5){int nch=au32(q+0xE)&0xFFFF;if(nch<1||nch>6){static u32 w5;if(w5++<3)LOG("audio: t5 Reverb skipped on mix %u: channel count %u outside 1..6 (effect stays bypassed)\n",mix,(u32)(au32(q+0xE)&0xFFFF));continue;}
       if(!f->rv){f->rv=calloc(1,sizeof *f->rv);if(!f->rv)continue;}
-      areverb_setup(f->rv,q);float*io[6]={0};
+      areverb_setup(f->rv,q);
+      if(!f->rvlog){f->rvlog=1;LOG("audio: effect type 5 (Reverb I3DL2) active on mix %u: %u ch, room %.0f mB refl %.0f mB rev %.0f mB dry %.2f, in-map %d %d %d %d %d %d\n",mix,(u32)nch,af32(q+0x28),af32(q+0x2C),af32(q+0x30),af32(q+0x44),(int)(signed char)q[0],(int)(signed char)q[1],(int)(signed char)q[2],(int)(signed char)q[3],(int)(signed char)q[4],(int)(signed char)q[5]);}   /* build 31: the reverb ran silently until now; this proves the send bus is getting room sound (first suspect on the loud-voices report) */
+      float*io[6]={0};
       for(int c=0;c<nch;c++){int in=(signed char)q[c],out=(signed char)q[6+c];if(in<0||in>=24||out<0||out>=24)continue;
         float*src=r->samples+((size_t)mix*24+in)*AF,*dst=r->samples+((size_t)mix*24+out)*AF;if(dst!=src)memcpy(dst,src,AF*sizeof(float));io[c]=dst;}
       areverb(f->rv,io,nch,nch==6?3:-1);}
@@ -486,8 +488,14 @@ static void aeffects_run(ARenderer*r,u32 mix){
           (u32)(q[12]|((u16)q[13]<<8)),(u32)(q[14]|((u16)q[15]<<8)),au32(q+16),au32(q+20),au32(q+24),q14(au32(q+28)),q14(au32(q+32)),q14(au32(q+36)),q14(au32(q+40)),q14(au32(q+44)),q14(au32(q+48))); }
       else if(f->type==6){ LOG("audio: t6 BiquadFilter (kill switch active): b=(%.4f %.4f %.4f) a=(%.4f %.4f) ch=%u status=%u\n",
           af32(q+16),af32(q+20),af32(q+24),af32(q+28),af32(q+32),(u32)q[36],(u32)q[37]); }
-      else if(f->type==7||f->type==9){ LOG("audio: t%u Limiter/Compressor not modelled; raw floats@16..31:",(u32)f->type);
-        for(int k=0;k<4;k++)LOG(" %.4f",af32(q+16+k*4)); LOG("\n"); }
+      else if(f->type==7){ LOG("audio: t7 Limiter not modelled (LimiterParameter.cs layout): in");for(int k=0;k<6;k++)LOG(" %d",(int)(signed char)q[k]);
+        LOG(" out");for(int k=0;k<6;k++)LOG(" %d",(int)(signed char)q[6+k]);
+        LOG(" chmax=%u ch=%u rate=%u latmax=%u attack=%u release=%u lat=%u atkcoef=%.4f relcoef=%.4f thr=%.4f ingain=%.4f outgain=%.4f dbmin=%d dbmax=%d status=%u",(u32)(q[12]|((u16)q[13]<<8)),(u32)(q[14]|((u16)q[15]<<8)),(u32)au32(q+16),(u32)au32(q+20),(u32)au32(q+24),(u32)au32(q+28),(u32)au32(q+32),af32(q+36),af32(q+40),af32(q+44),af32(q+48),af32(q+52),ai32(q+56),ai32(q+60),(u32)au32(q+64));
+        LOG("\n"); }   /* build 31: reference-layout decode (was 4 raw floats); LimiterParameter.cs Pack=1 offsets */
+      else if(f->type==9){ LOG("audio: t9 Compressor not modelled (CompressorParameter.cs layout): in");for(int k=0;k<6;k++)LOG(" %d",(int)(signed char)q[k]);
+        LOG(" out");for(int k=0;k<6;k++)LOG(" %d",(int)(signed char)q[6+k]);
+        LOG(" chmax=%u ch=%u rate=%u thr=%.4f ratio=%.4f attack=%u release=%u ingain=%.4f atkcoef=%.4f relcoef=%.4f outgain=%.4f status=%u makeup=%u",(u32)(q[12]|((u16)q[13]<<8)),(u32)(q[14]|((u16)q[15]<<8)),(u32)au32(q+16),af32(q+20),af32(q+24),(u32)au32(q+28),(u32)au32(q+32),af32(q+36),af32(q+40),af32(q+44),af32(q+48),(u32)au32(q+52),(u32)q[56]);
+        LOG("\n"); }   /* build 31: CompressorParameter.cs Pack=1 offsets */
       else { LOG("audio: t%u decode: in",(u32)f->type);for(int k=0;k<12;k++)LOG(" %d",(signed char)q[k]);
         LOG(" out@24");for(int k=0;k<12;k++)LOG(" %d",(signed char)q[24+k]);
         LOG(" u32@48=%u floats@48",au32(q+48));for(int k=0;k<4;k++)LOG(" %.4f",af32(q+48+k*4));
@@ -557,7 +565,7 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
         if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
         if(!r->logged_voice){r->logged_voice=1;LOG("audio: first voice %u, format %u, %u channels, %u Hz, volume %.3f, mix %u, %u buffers\n",id,vi[0xB],au32(vi+0x18),rate,volume,mix,v->nq);}
         int n=0;for(;n<AF&&v->nq;n++){ABuffer*b=&v->q[0];u32 at=(u32)v->position;if(at>=b->frames)at=b->frames-1;u32 next=at+1;if(next>=b->frames)next=b->loop?0:at;float fraction=(float)(v->position-at);
-          for(u32 ch=0;ch<b->channels;ch++){float value=b->pcm[at*b->channels+ch]+(b->pcm[next*b->channels+ch]-b->pcm[at*b->channels+ch])*fraction;value=abiquad(v,vi,ch,value)*volume; hot_note(vi? 0:0, 0); hot_note((u32)vi[0], value<0?-value:value);
+          for(u32 ch=0;ch<b->channels;ch++){float value=b->pcm[at*b->channels+ch]+(b->pcm[next*b->channels+ch]-b->pcm[at*b->channels+ch])*fraction;value=abiquad(v,vi,ch,value)*volume; hot_note(id, value<0?-value:value);   /* build 31: the real voice id (was vi[0], the low byte only, plus a dead hot_note(0,0) call) */
             if(st){for(u32 k=ch;k<st->count;k+=b->channels){if(st->ids[k]>=ASD)continue;const ADest*d=&r->dest[st->ids[k]];if(!d->used||d->mix>=AM||!r->mix[d->mix].valid)continue;
                 u32 dc=r->mix[d->mix].count>24?24:r->mix[d->mix].count;for(u32 dst=0;dst<dc;dst++){float gain=d->volume[dst];if(gain)r->samples[((size_t)d->mix*24+dst)*AF+n]+=value*gain;}}
               continue;}
@@ -604,6 +612,6 @@ for(int n=0;n<AF;n++){float sl=astereo_sample(r,n,0,final_volume),sr=astereo_sam
         if(g_lim_said<8){ g_lim_said++; LOG("audio: master limiter engaged, env %.2f gain %.2f (%.1f dB down; SWR_NO_MASTER_LIMIT=1 off, SWR_LIMIT_TH/REL tune)\n",g_lim_env,g2,-db); } } } }
   for(int ch=0;ch<2;ch++){ float sample= ch? sr: sl;
     float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(absolute>g_audio_side[ch])g_audio_side[ch]=absolute;if(sample>0.9999695f){sample=0.9999695f;g_audio_clipped++;}if(sample< -1){sample= -1;g_audio_clipped++;}pcm[n*2+ch]=(i16)lrintf(sample*32768);} }
-    aoutput(pcm);acapture(pcm);if(r->ticks%1000==0){ g_hot_tick=r->ticks; { u32 b0=0,b1=0,b2=0; for(u32 q=0;q<256;q++){ float a=g_hot_v[q]; if(a>=g_hot_v[b0]){b2=b1;b1=b0;b0=q;} else if(a>g_hot_v[b1]){b2=b1;b1=q;} else if(a>g_hot_v[b2]){b2=q;} } if(g_hot_v[b0]>0.5f) LOG("audio: hot voices: %u(%.2f) %u(%.2f) %u(%.2f)\n",b0,g_hot_v[b0],b1,g_hot_v[b1],b2,g_hot_v[b2]); for(u32 q=0;q<256;q++) g_hot_v[q]=0; } LOG("audio: %u active voices, final mix volume %.3f, peak %.4f, left %.4f right %.4f, sink channels %u; since the last line %llu voice blocks ran out of sound early, %llu real gaps (a voice ran dry, then got more sound), %llu samples clipped, %llu voice reads clamped at 1.0, limiter limited %llu blocks, max reduction %.1f dB\n",active,final_volume,peak,g_audio_side[0],g_audio_side[1],r->sink_count,(unsigned long long)g_audio_starved,(unsigned long long)g_audio_gaps,(unsigned long long)g_audio_clipped,(unsigned long long)g_voice_clamped,(unsigned long long)g_lim_whit,g_lim_wred);g_audio_starved=0;g_audio_clipped=0;g_audio_gaps=0;g_voice_clamped=0;g_audio_side[0]=g_audio_side[1]=0;g_lim_whit=0;g_lim_wred=0;}
+    aoutput(pcm);acapture(pcm);if(r->ticks%1000==0){ g_hot_tick=r->ticks; { u32 b0=0,b1=0,b2=0; for(u32 q=0;q<AV;q++){ float a=g_hot_v[q]; if(a>=g_hot_v[b0]){b2=b1;b1=b0;b0=q;} else if(a>g_hot_v[b1]){b2=b1;b1=q;} else if(a>g_hot_v[b2]){b2=q;} } if(g_hot_v[b0]>0.5f) LOG("audio: hot voices: %u(%.2f) %u(%.2f) %u(%.2f)\n",b0,g_hot_v[b0],b1,g_hot_v[b1],b2,g_hot_v[b2]); for(u32 q=0;q<AV;q++) g_hot_v[q]=0; } LOG("audio: %u active voices, final mix volume %.3f, peak %.4f, left %.4f right %.4f, sink channels %u; since the last line %llu voice blocks ran out of sound early, %llu real gaps (a voice ran dry, then got more sound), %llu samples clipped, %llu voice reads clamped at 1.0, limiter limited %llu blocks, max reduction %.1f dB\n",active,final_volume,peak,g_audio_side[0],g_audio_side[1],r->sink_count,(unsigned long long)g_audio_starved,(unsigned long long)g_audio_gaps,(unsigned long long)g_audio_clipped,(unsigned long long)g_voice_clamped,(unsigned long long)g_lim_whit,g_lim_wred);g_audio_starved=0;g_audio_clipped=0;g_audio_gaps=0;g_voice_clamped=0;g_audio_side[0]=g_audio_side[1]=0;g_lim_whit=0;g_lim_wred=0;}
   }r->ticks++;
 }
