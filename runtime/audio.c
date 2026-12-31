@@ -204,6 +204,14 @@ static void aoutput(const i16*pcm);
 #endif
 static u64 g_voice_clamped;   /* build 26: voices whose volume was held down at 1.0 */
 static float g_audio_side[2];   /* loudest left and right sample since the last audio log line */
+/* build 35: the in-game per-bus sliders. Alex's report (2026-12-19): only the global slider does anything; the
+   per-channel/per-bus sliders are dead. The renderer input carries the bus gains (SNDD dest volumes, AMix mix
+   volumes) and aroutes() applies them every update, so either the game never changes them in the input stream
+   (the slider writes somewhere else) or it changes them and we miss the delta. These arrays remember the last
+   applied value of every bus gain; a change is logged once ("bus gain"), so the next session NAMES where the
+   slider values land, or proves the input stream never carries them. SWR_NO_BUS_LOG=1: silent */
+static float g_bus_last[ASD+AM*24+1];   /* [0..ASD) dest volumes flattened below, then per-mix */
+static u8 g_bus_have[ASD+AM*24+1];
 static float g_win_peak;        /* build 34: loudest sample over the WHOLE window; the old 'peak' was the last tick's, mislabeled */
 static u64 g_audio_starved, g_audio_clipped, g_audio_gaps;   /* reported with the "active voices" line */
 /* How many more 5 ms blocks every playing voice can still mix from what it has queued (looping sounds don't count).
@@ -255,10 +263,14 @@ static float vol_ramp_hold(u32 id,float ask){
     if(ask<ramp_hold_[id]*0.92f){ ramp_n_[id]=0; }   /* build 32: ask keeps DECREASING under the hold = a real fade, not the input ladder: release at once */
     else if(ask>=est*0.98f||ramp_n_[id]>ht){ ramp_n_[id]=0; if(ask>est*0.6f) est=ask; }
     else return ramp_hold_[id];
-  } else if(ask<est*g_ramp_gate()&&ask>est*0.05f&&est>1e-4f&&ramp_prev_[id]>=est*0.85f){
+  } else if(ask<est*g_ramp_gate()&&ask>est*0.05f&&est>1e-4f&&ramp_prev_[id]>=est*0.95f){
     /* build 32: arm only on a one-step drop from a STABLE level (the input-ladder signature: est, then est/6 in one
        tick, then climb). A gradual fade never has prev >= 0.85*est right before dropping below the gate, so menu
-       stings and cut sounds fade instead of being held loud for the hold window. */
+       stings and cut sounds fade instead of being held loud for the hold window.
+       build 35: the arm gate 0.85 -> 0.95. The dev-34 session (with build 33's per-sample envelope already live)
+       still logged 39 ramp holds, all on tiny values (0.12 over 0.03, 0.02 over 0.01): the envelope made the hold
+       mostly redundant, and what it still caught were real small fades being held a tick loud. The ladder signature
+       is a drop to ~1/6, so 0.95 still arms on it; a gradual fade from 0.95*est no longer does. */
     ramp_hold_[id]=est; ramp_n_[id]=1;
     { static u64 lt; u64 nw=plat_ns(); if(nw-lt>5000000000ull){ lt=nw; LOG("audio: ramp hold: voice %u held at %.2f over an ask of %.2f (gate %.2f, cap %d ticks, SWR_RAMP_GATE=0.55 for the old gate)\n",id,est,ask,g_ramp_gate(),ht); } }
     return est;
@@ -286,11 +298,17 @@ static void aroutes(ARenderer*r,const u32*ih,const u8*input,u64 size){
         if(id<ASI){ASplit*t=&r->split[id];t->count=cnt>ASL?ASL:cnt;for(u32 k=0;k<t->count;k++)t->ids[k]=(u16)au32(q+0x10+4*k);}
         q+=0x1C+4ull*cnt;if(q+4<=se&&memcmp(q,"SNDI",4)&&memcmp(q,"SNDD",4)){const u8*z=q;while(z+4<=se&&z<q+64&&memcmp(z,"SNDI",4)&&memcmp(z,"SNDD",4))z+=4;q=z;}}
       for(u32 i=0;i<nd&&q+0xA8<=se;i++,q+=0xA8){if(memcmp(q,"SNDD",4))break;u32 id=au32(q+4);if(id>=ASD)continue;ADest*d=&r->dest[id];
-        d->mix=au32(q+0x68);d->used=q[0x9C];for(int k=0;k<24;k++)d->volume[k]=af32(q+8+k*4);}}}
+        d->mix=au32(q+0x68);d->used=q[0x9C];for(int k=0;k<24;k++){float v=af32(q+8+k*4);u32 s=id*24+k;   /* build 35: per-bus slider watch */
+          if(g_bus_have[s]&&g_bus_last[s]!=v&&isfinite(v)){ static int bsaid; if(bsaid<24&&!getenv("SWR_NO_BUS_LOG")){ bsaid++; LOG("audio: bus gain change: dest %u ch %u %.3f -> %.3f (the game's per-bus slider path; if this never fires the sliders write somewhere else)\n",id,k,g_bus_last[s],v); } }
+          g_bus_have[s]=1; g_bus_last[s]=v; d->volume[k]=v; }}}}
   off+=ih[4]+(u64)ih[3]+ih[5]+ih[9];if(off+ih[6]>size)return;
   u32 count=ih[6]/0x930;const u8*p=input+off;
   if(ih[6]>=0x20&&(ih[6]-0x20)%0x930==0){count=au32(p+4);if(count>(ih[6]-0x20)/0x930)return;p+=0x20;}
-  for(u32 i=0;i<count;i++,p+=0x930){u32 id=au32(p+0x10);if(id>=AM)continue;AMix*m=&r->mix[id];m->valid=1;m->used=p[0xC];m->count=au32(p+8);if(m->count>24)m->count=24;m->volume=af32(p);m->dest=au32(p+0x924);memcpy(m->matrix,p+0x24,sizeof m->matrix);}
+  for(u32 i=0;i<count;i++,p+=0x930){u32 id=au32(p+0x10);if(id>=AM)continue;AMix*m=&r->mix[id];m->valid=1;m->used=p[0xC];m->count=au32(p+8);if(m->count>24)m->count=24;
+    {float v=af32(p);u32 s=ASD+id;   /* build 35: per-bus slider watch on the mix volume itself */
+      if(g_bus_have[s]&&g_bus_last[s]!=v&&isfinite(v)){ static int bsaid2; if(bsaid2<24&&!getenv("SWR_NO_BUS_LOG")){ bsaid2++; LOG("audio: bus gain change: mix %u volume %.3f -> %.3f\n",id,g_bus_last[s],v); } }
+      g_bus_have[s]=1; g_bus_last[s]=v; m->volume=v;}
+    m->dest=au32(p+0x924);memcpy(m->matrix,p+0x24,sizeof m->matrix);}
   off+=ih[6];if(off+ih[7]>size)return;
   for(u32 i=0;i<ih[7]/0x140;i++){p=input+off+i*0x140;if(p[0]==1&&p[1]){u32 count=au32(p+0x120);if(count>AC)count=AC;r->sink_count=count;memcpy(r->sink_inputs,p+0x124,count);
     const float defaults[4]={1.f,.707f,.251f,.707f};

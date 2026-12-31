@@ -472,7 +472,22 @@ static void vic_execute(u32* r){
     /* with H.264 every picture is filed by its surface, so a miss is a surface not decoded yet (a video starting).
        The fallbacks below (newest picture of the same size, else the last one decoded on any channel) then showed a
        picture of another video: Metroid Prime 4's title screen flashed in its intro. They stay for VP9 */
-    if(strict) return; }
+    if(strict){   /* build 35: the white-noise frame. The surface was uninitialized guest memory and the game
+                     presented it before the first picture landed (dev-34 log t=5.18: "output left as it was",
+                     then "VIC wrote a 1920x1080 RGBA picture" = the white-noise frame before the title FMV).
+                     Clear the output to black once per surface instead, so a present before the first picture
+                     shows black, not noise. SWR_NO_VIC_BLACK=1: leave it as it was */
+      static int black_off=-1; if(black_off<0) black_off=getenv("SWR_NO_VIC_BLACK")!=NULL;
+      u64 ly0=(u64)r[0x720/4]<<8, lc0=(u64)r[0x724/4]<<8; u64 cfg0=(u64)r[0x708/4]<<8;
+      u8* cs0=iova_ptr(cfg0,0x28); u64 cfgv=0; if(cs0) memcpy(&cfgv,cs0+0x20,8);
+      u32 blk0=(u32)((cfgv>>11)&15), bh0=(u32)((cfgv>>15)&15);
+      u32 sw0=(u32)((cfgv>>32)&0x3FFF)+1, sh0=(u32)((cfgv>>46)&0x3FFF)+1;
+      if(!blk0 && !black_off && cs0){
+        u32 pitch0=sw0*4; u64 lim0=(u64)pitch0*sh0;
+        u8* py0=iova_ptr(ly0,lim0);
+        if(py0){ memset(py0,0,lim0); if(lc0){ u8* pc0=iova_ptr(lc0,(u64)pitch0*((sh0+1)/2)); if(pc0) memset(pc0,0,(u64)pitch0*((sh0+1)/2)); }
+          static u32 said0; if(said0<3){ said0++; LOG("video: VIC miss on a fresh surface: cleared the output to black instead of presenting uninitialized memory (SWR_NO_VIC_BLACK=1: off)\n"); } } }
+      return; } }
   if(picture){fy=picture->y;fuv=picture->uv;fw=picture->w;fh=picture->h;}
   { static u32 nv; nv++; if(nv%120==0) LOG("video: %u VIC jobs so far\n",nv); }
   u64 ly=(u64)r[0x720/4]<<8, lc=(u64)r[0x724/4]<<8, cfg_iova=(u64)r[0x708/4]<<8;

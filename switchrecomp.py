@@ -337,9 +337,13 @@ def build_runtime(cc, out, target_win, backend, say, opt='2'):
     h264_dl = not h264 and not target_win and backend in ('x11', 'headless')
     if h264_dl: cmd += ['-DSWR_H264_DLOPEN']
     # FFmpeg's faster H.264 decoder when its headers are on the build machine (loaded at run time, OpenH264 otherwise)
-    if not target_win and backend in ('x11', 'headless') and os.path.isfile('/usr/include/libavcodec/avcodec.h') and not os.environ.get('SWR_NO_FFMPEG'):
-        cmd += ['-DSWR_H264_FFMPEG']
-    elif not h264: cmd += ['-DSWR_NO_H264']
+    h264_ffmpeg = (not target_win and backend in ('x11', 'headless')
+                   and os.path.isfile('/usr/include/libavcodec/avcodec.h') and not os.environ.get('SWR_NO_FFMPEG'))
+    if h264_ffmpeg: cmd += ['-DSWR_H264_FFMPEG']
+    # build 35 fix: only declare "no H.264" when there is genuinely no H.264 source at all. The old `elif not h264`
+    # fired on a dlopen build too, so host1x.c's #ifndef SWR_NO_H264 excluded the whole H.264 path INCLUDING the
+    # dlopen loader, and the videos stayed black on every machine without the static libs (nvidia: "no H.264 decoder").
+    if not h264 and not h264_dl and not h264_ffmpeg: cmd += ['-DSWR_NO_H264']
     if vp9: cmd += ['-DSWR_HAVE_VP9']
     if release: cmd += ['-DSWR_RELEASE']
     if os.environ.get('SWR_RUNTIME_DEFS'): cmd += os.environ['SWR_RUNTIME_DEFS'].split()   # e.g. -DSWR_NO_SKIPCUT for a test build

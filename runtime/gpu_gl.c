@@ -1356,8 +1356,9 @@ static Tex* tex_from_tic_(u32* tic){
   if(t->levels>1 && sz>0 && sz<=(8ull<<20)){ static int msaid, mfaid; int* mc= atmo_fam? &mfaid : &msaid; if(*mc<(atmo_fam? 200:40)){ (*mc)++;
     u64 sum=0, mx=0, n=0, cap=sz<(1ull<<21)? sz : (1ull<<21);
     for(u64 o=0;o<cap;o+=4096){ u8 b[64]; gmem_read(gva+o,b,64); for(int i=0;i<64;i++){ sum+=b[i]; n++; if(b[i]>mx) mx=b[i]; } }
-    { int bi=g_blackcube_find(gva); if(bi>=0 && g_blackcube[bi].said<2 && n && (double)sum/(double)n>0.5){ g_blackcube[bi].said=2;   /* build 31: the re-create case */
-        LOG("gpu: SKY-CUBE-FILLED at %llx: this address was marked SKY-CUBE-BLACK at an earlier upload and the bytes sampled at THIS creation average %.2f (max %llu) = the game re-created it with real content; correlate with the moment the sky was bound\n",(unsigned long long)gva,(double)sum/(double)n,(unsigned long long)mx); } }
+    { u64 nz=0; for(u64 o=0;o<cap;o+=4096){ u8 b[64]; gmem_read(gva+o,b,64); for(int i=0;i<64;i++) if(b[i]) nz++; }
+      int bi=g_blackcube_find(gva); if(bi>=0 && g_blackcube[bi].said<2 && n && (double)nz/(double)n>0.25){ g_blackcube[bi].said=2;   /* build 31: the re-create case; build 35: the fill test counts NONZERO bytes, not a byte average: the 141.17 misfire on 2026-12-26 was a byte average over COMPRESSED bytes, which says nothing about content; a re-created cube with real content has a large nonzero fraction even compressed, an all-black one does not */
+        LOG("gpu: SKY-CUBE-FILLED at %llx: this address was marked SKY-CUBE-BLACK at an earlier upload and %.1f%% of the bytes sampled at THIS creation are nonzero (mean byte %.2f max %llu) = the game re-created it with real content; correlate with the moment the sky was bound\n",(unsigned long long)gva,100.0*(double)nz/(double)n,(double)sum/(double)n,(unsigned long long)mx); } }
     LOG("gpu: multi-level texture %ux%u levels=%u fmt=%x at %llx: %llu bytes sampled at creation, mean byte %.2f max %llu\n",
         w,h,levels,tic[0]&0x7FFFF,(unsigned long long)gva,(unsigned long long)n,n? (double)sum/(double)n : 0.0,(unsigned long long)mx); } }
   t->video_gen=video_surface_generation(gmem_ptr(gva,1),sz);
