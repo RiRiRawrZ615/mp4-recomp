@@ -3,9 +3,12 @@
 #include <string>
 
 // the GitHub repository (owner/name) the Play screen's updates and its bug report page use, on Linux and Windows
-// (SWR_UPDATE_REPO overrides it at run time)
+// (SWR_UPDATE_REPO overrides it at run time). This is RiRi's fork: the releases (AppImage + update-linux.txt, the
+// /latest channel the updater reads) are published there, NOT on upstream linuxopt/mp4-recomp, whose own releases
+// stop at v2026.11.23. Pointing upstream would have the updater check a stale November release instead of the
+// December builds. Changed 2026-12-31 with the build 35 beta release.
 #ifndef MP4_REPO
-#define MP4_REPO "linuxopt/mp4-recomp"
+#define MP4_REPO "RiRiRawrZ615/mp4-recomp"
 #endif
 #include <vector>
 #include <map>

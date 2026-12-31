@@ -98,5 +98,10 @@ if ! cmp -s "$HERE/usr/bin/metroid-prime-4-recomp" "$GAME/$EXE"; then
 fi
 [ -d "$GAME/licenses" ] || cp -r "$HERE/usr/share/metroid-prime-4-recomp/licenses" "$GAME/licenses" 2>/dev/null
 export SWR_RECOMPILER="$HERE/usr/share/metroid-prime-4-recomp/recompiler"
+# the updates and bug-report page point at RiRi's fork, where the releases (AppImage + update-linux.txt, the /latest
+# channel) are published; upstream linuxopt/mp4-recomp's own releases stop at v2026.11.23. The runtime reads this at
+# run time (SWR_UPDATE_REPO), so an older AppImage built before the MP4_REPO constant was changed still updates from
+# the fork. Set only if the player has not already chosen a repo.
+[ -n "$SWR_UPDATE_REPO" ] || export SWR_UPDATE_REPO="RiRiRawrZ615/mp4-recomp"
 cd "$GAME" || exit 1
 exec "./$EXE" "$@"
